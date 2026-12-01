@@ -920,20 +920,22 @@ class Analyze(Task):
         # Count free Cysteines
         if self.free_cys:
             cysteine_mask = (
-                torch.argmax(feat["res_type"], dim=-1)
-                == const.token_ids["CYS"] & feat["design_mask"]
-            )
+                res_type_argmax == const.token_ids["CYS"]
+            ) & protein_design_mask
             cysteine_sulfur_indices = (
                 torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)[cysteine_mask]
                 + const.ref_atoms["CYS"].index("SG")
                 - const.ref_atoms["CYS"].index("CA")
             )
             cysteine_coords = feat["coords"][0][cysteine_sulfur_indices]
-            free_cysteines = 0
-            dist = torch.cdist(cysteine_coords, cysteine_coords)
-            for i in range(dist.shape[0]):
-                if dist[i, torch.argsort(dist[i])[1]] > 4.0:
-                    free_cysteines += 1
+            if cysteine_coords.shape[0] <= 1:
+                free_cysteines = int(cysteine_coords.shape[0])
+            else:
+                free_cysteines = 0
+                dist = torch.cdist(cysteine_coords, cysteine_coords)
+                for i in range(dist.shape[0]):
+                    if dist[i, torch.argsort(dist[i])[1]] > 4.0:
+                        free_cysteines += 1
             metrics["free_cysteines"] = free_cysteines
 
         # Quality of Cysteine-Cysteine bonds
