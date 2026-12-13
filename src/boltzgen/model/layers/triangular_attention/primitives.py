@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 import math
 from typing import Callable, List, Optional, Tuple
 
@@ -25,6 +26,8 @@ from boltzgen.model.layers.triangular_attention.utils import (
 
 import torch.nn as nn
 from scipy.stats import truncnorm
+
+from boltzgen.model.layers import initialize as _boltz_init
 
 
 def _prod(nums):
@@ -50,12 +53,16 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
 
 
 def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
+    skipped = _boltz_init._active_skip_list()
+    if skipped is not None:
+        skipped.append((weights, scale, fan))
+        return
     shape = weights.shape
     f = _calculate_fan(shape, fan)
     scale = scale / max(1, f)
     a = -2
     b = 2
-    std = math.sqrt(scale) / truncnorm.std(a=a, b=b, loc=0, scale=1)
+    std = math.sqrt(scale) / _boltz_init._TRUNCNORM_STD_2
     size = _prod(shape)
     samples = truncnorm.rvs(a=a, b=b, loc=0, scale=std, size=size)
     samples = np.reshape(samples, shape)
@@ -262,10 +269,143 @@ def _attention(
     return a
 
 
+logger = logging.getLogger(__name__)
+_FLASH_TRIATTN_DISABLED = False
+_CUEQ_SM120_TRIATTN_DISABLED = False
+_CUEQ_SM120_MIN_SEQ_K = 200
+_CUEQ_SM120_MIN_SEQ_Q = 101
+_CUEQ_SM120F_SUPPORT: Optional[bool] = None
+
+
+def _cueq_has_sm120f_support() -> bool:
+    """Return True if installed cuequivariance_ops_torch supports SM120f."""
+    global _CUEQ_SM120F_SUPPORT
+    if _CUEQ_SM120F_SUPPORT is None:
+        try:
+            import importlib
+
+            cueq_mod = importlib.import_module(
+                "cuequivariance_ops_torch.triangle_attention"
+            )
+            _CUEQ_SM120F_SUPPORT = bool(
+                getattr(cueq_mod, "_HAS_SM120F_SUPPORT", False)
+            )
+        except Exception:  # noqa: BLE001
+            _CUEQ_SM120F_SUPPORT = False
+    return _CUEQ_SM120F_SUPPORT
+
+
+def _prefer_cueq_sm120_triattn(
+    q: torch.Tensor, k: torch.Tensor, *, is_training: bool = False
+) -> Optional[torch.dtype]:
+    """Return target 16-bit dtype when cuEq SM120f beats Triton on Blackwell sm_120."""
+    if (
+        is_training
+        or _CUEQ_SM120_TRIATTN_DISABLED
+        or torch.is_grad_enabled()
+        or not q.is_cuda
+    ):
+        return None
+    from boltzgen.model.kernels import detect_gpu_profile, fast_kernels_disabled
+
+    if fast_kernels_disabled():
+        return None
+    profile = detect_gpu_profile(q.device)
+    if profile.is_rocm or profile.cc != (12, 0):
+        return None
+    eff_dt = (
+        torch.get_autocast_dtype("cuda")
+        if torch.is_autocast_enabled("cuda")
+        else q.dtype
+    )
+    if eff_dt not in (torch.bfloat16, torch.float16):
+        return None
+    if (
+        q.dim() < 4
+        or k.dim() != q.dim()
+        or q.shape[-1] not in (32, 64, 128)
+        or q.shape[-2] < _CUEQ_SM120_MIN_SEQ_Q
+        or k.shape[-2] < _CUEQ_SM120_MIN_SEQ_K
+        or (k.shape[-2] % 8) != 0
+    ):
+        return None
+    if not _cueq_has_sm120f_support():
+        return None
+    return eff_dt
+
+
+def _fallback_pytorch_triattn(q, k, v, tri_bias, mask, scale):
+    if mask is not None and torch.float16 in (q.dtype, k.dtype, tri_bias.dtype):
+        # Compute masked FP32 logits so -1e9 never overflows FP16 to -inf -> NaN,
+        # and apply the mask after tri_bias so large bias values cannot override masked keys.
+        a = torch.matmul((q * scale).float(), permute_final_dims(k.float(), (1, 0)))
+        a = a + tri_bias.float()
+        a = a.masked_fill(~mask.bool(), -1e9)
+        a = torch.softmax(a, dim=-1).to(v.dtype)
+        return torch.matmul(a, v)
+    biases = [tri_bias]
+    if mask is not None:
+        zero = torch.zeros((), dtype=tri_bias.dtype, device=q.device)
+        neg_inf = torch.full((), -1e9, dtype=tri_bias.dtype, device=q.device)
+        biases = [torch.where(mask, zero, neg_inf), tri_bias]
+    return _attention(q * scale, k, v, biases)
+
+
 @torch.compiler.disable
-def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
-    from cuequivariance_torch.primitives.triangle import triangle_attention
-    return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
+def kernel_triangular_attn(q, k, v, tri_bias, mask, scale, *, is_training: bool = False):
+    global _FLASH_TRIATTN_DISABLED, _CUEQ_SM120_TRIATTN_DISABLED
+    sm120_dt = _prefer_cueq_sm120_triattn(q, k, is_training=is_training)
+    if sm120_dt is not None:
+        try:
+            from cuequivariance_torch.primitives.triangle import triangle_attention
+
+            q_c = q if q.dtype == sm120_dt else q.to(sm120_dt)
+            k_c = k if k.dtype == sm120_dt else k.to(sm120_dt)
+            v_c = v if v.dtype == sm120_dt else v.to(sm120_dt)
+            b_c = tri_bias if tri_bias.dtype == sm120_dt else tri_bias.to(sm120_dt)
+            return triangle_attention(q_c, k_c, v_c, b_c, mask=mask, scale=scale)
+        except Exception as exc:  # noqa: BLE001
+            if (
+                isinstance(exc, torch.cuda.OutOfMemoryError)
+                or "out of memory" in str(exc).lower()
+            ):
+                raise
+            if not isinstance(exc, (ValueError, NotImplementedError)):
+                _CUEQ_SM120_TRIATTN_DISABLED = True
+                logger.warning(
+                    "cuEquivariance SM120f triangle attention unavailable; falling back to Triton: %s",
+                    exc,
+                )
+    if not is_training and not _FLASH_TRIATTN_DISABLED:
+        from boltzgen.model.kernels.triattn import (
+            flash_triangle_attention,
+            flash_triattn_supported,
+        )
+
+        if flash_triattn_supported(q, k, v, tri_bias, mask=mask):
+            try:
+                return flash_triangle_attention(
+                    q, k, v, tri_bias, mask=mask, scale=scale
+                )
+            except Exception as exc:  # noqa: BLE001
+                if (
+                    isinstance(
+                        exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError)
+                    )
+                    or "out of memory" in str(exc).lower()
+                ):
+                    raise
+                _FLASH_TRIATTN_DISABLED = True
+                logger.warning(
+                    "Triton flash triangle attention unavailable; falling back: %s",
+                    exc,
+                )
+    try:
+        from cuequivariance_torch.primitives.triangle import triangle_attention
+
+        return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
+    except (ImportError, NotImplementedError):
+        return _fallback_pytorch_triattn(q, k, v, tri_bias, mask, scale)
 
 
 class Attention(nn.Module):
@@ -404,6 +544,7 @@ class Attention(nn.Module):
                 tri_bias=tri_bias,
                 mask=mask.bool(),
                 scale=scale,
+                is_training=self.training,
             )
             o = o.transpose(-2, -3)
 

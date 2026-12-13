@@ -20,6 +20,7 @@ import json
 
 from boltzgen.task.analyze.analyze_utils import (
     TARGET_ID_RE,
+    _load_stack,
     calc_hydrophobicity,
     compute_chain_liability_metrics,
     chain_hydrophobicity,
@@ -35,6 +36,7 @@ from boltzgen.task.analyze.analyze_utils import (
     make_histogram,
     save_design_only_structure_to_cif,
     save_design_only_structure_to_pdb,
+    structure_to_biotite_atoms,
     vendi_scores,
     vendi_sequences,
 )
@@ -308,7 +310,7 @@ class Analyze(Task):
             print(msg)
             return
         num_processes = min(self.num_processes, multiprocessing.cpu_count(), num)
-        if num_processes == 1:
+        if num_processes == 1 or (not self.compute_lddts and num <= 16):
             for idx in tqdm(range(num)):
                 sample_id = self.compute_metrics(idx)
                 if sample_id is not None:
@@ -477,11 +479,11 @@ class Analyze(Task):
         for k in novelty_metrics:
             avg_metrics[k] = novelty_metrics[k]
 
-        _, histograms = self.make_histograms(all_metrics)
-
         # Log to Wandb
         if self.wandb is not None and not self.debug:
             import wandb
+
+            _, histograms = self.make_histograms(all_metrics)
 
             print("\nOverall average metrics:", avg_metrics)
 
@@ -744,13 +746,10 @@ class Analyze(Task):
 
         # largest hydrophobic patch area original
         if self.largest_hydrophobic:
-            # A prior invocation may have left incomplete or stale scratch data.
-            save_design_only_structure_to_cif(
-                atom_design_mask=atom_chain_mask,
-                structure=feat["str_gen"],
-                output_path=des_cif_path,
+            design_atoms = structure_to_biotite_atoms(
+                feat["str_gen"], atom_mask=atom_chain_mask
             )
-            area = largest_hydrophobic_patch_area(des_cif_path)
+            area = largest_hydrophobic_patch_area(None, atoms=design_atoms)
             metrics["design_largest_hydrophobic_patch"] = area
         if des_cif_path is not None:
             des_cif_path.unlink(missing_ok=True)
@@ -1026,7 +1025,7 @@ class Analyze(Task):
 
                 # Compute backbone folding metrics when refolding only the designed part
                 if self.backbone_fold_metrics:
-                    feat_bb = copy.deepcopy(feat_design)
+                    feat_bb = dict(feat_design)
                     feat_bb["atom_resolved_mask"] = feat_bb["atom_resolved_mask"].to(
                         bool
                     ) & feat_bb["backbone_mask"].to(bool)
@@ -1067,7 +1066,7 @@ class Analyze(Task):
 
             # Compute backbone folding metrics when refolding the whole complex
             if self.backbone_fold_metrics:
-                feat_bb = copy.deepcopy(feat)
+                feat_bb = dict(feat)
                 feat_bb["atom_resolved_mask"] = feat_bb["atom_resolved_mask"].to(
                     bool
                 ) & feat_bb["backbone_mask"].to(bool)
@@ -1122,12 +1121,13 @@ class Analyze(Task):
                 des_refold_pdb_dir / f"{feat['id']}_des_refold.pdb"
             )
             des_refold_cif_path = des_refold_pdb_path.with_suffix(".cif")
+            refold_structure = None
             if self.novelty_refolded or self.novelty_per_target_refolded:
-                structure, _, _ = Structure.from_feat(feat_out)
+                refold_structure, _, _ = Structure.from_feat(feat_out)
                 try:
                     save_design_only_structure_to_pdb(
                         atom_design_mask=atom_chain_mask,
-                        structure=structure,
+                        structure=refold_structure,
                         output_path=des_refold_pdb_path,
                     )
                 except Exception as e:
@@ -1137,28 +1137,31 @@ class Analyze(Task):
                     traceback.print_exc()
                     return None
 
-            # largest hydrophobic patch area refolded
+            refolded_atoms = None
+            if self.delta_sasa_refolded:
+                cif_path_refolded = self.refold_cif_dir / f"{feat['id']}.cif"
+                if not cif_path_refolded.exists():
+                    msg = f"Refolded cif path does not exist. This can happen if a process was interrupted between writing the refold .npz file and the refold .cif file. Missing path: {cif_path_refolded}"
+                    print(msg)
+                    return None
+                refolded_atoms = _load_stack(cif_path_refolded)[0]
+
+            # largest hydrophobic patch area refolded (order-independent from feat_out)
             if self.largest_hydrophobic_refolded:
-                structure, _, _ = Structure.from_feat(feat_out)
-                save_design_only_structure_to_cif(
-                    atom_design_mask=atom_chain_mask,
-                    structure=structure,
-                    output_path=des_refold_cif_path,
+                if refold_structure is None:
+                    refold_structure, _, _ = Structure.from_feat(feat_out)
+                design_refold_atoms = structure_to_biotite_atoms(
+                    refold_structure, atom_mask=atom_chain_mask
                 )
-                area_refold = largest_hydrophobic_patch_area(des_refold_cif_path)
+                area_refold = largest_hydrophobic_patch_area(
+                    None, atoms=design_refold_atoms
+                )
                 metrics["design_largest_hydrophobic_patch_refolded"] = area_refold
             if des_refold_cif_path is not None:
                 des_refold_cif_path.unlink(missing_ok=True)
 
             # delta sasa for refolded
             if self.delta_sasa_refolded:
-                cif_path_refolded = self.refold_cif_dir / f"{feat['id']}.cif"
-
-                if not cif_path_refolded.exists():
-                    msg = f"Refolded cif path does not exist. This can happen if a process was interrupted between writing the refold .npz file and the refold .cif file. Missing path: {cif_path_refolded}"
-                    print(msg)
-                    return None
-
                 # Compute delta sasa
                 (
                     delta_sasa_refolded,
@@ -1168,6 +1171,7 @@ class Analyze(Task):
                     cif_path_refolded,
                     atom_target_mask=resolved_atoms_target_mask,
                     atom_design_mask=resolved_atoms_chain_mask,
+                    atoms=refolded_atoms,
                 )
 
                 metrics["delta_sasa_refolded"] = delta_sasa_refolded

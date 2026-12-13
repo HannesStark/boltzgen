@@ -10,6 +10,10 @@ from boltzgen.model.modules.encoders import (
 )
 
 
+def _invalidate_dc_cache_hook(module, _incompatible) -> None:
+    module.invalidate_cache()
+
+
 class DiffusionConditioning(Module):
     def __init__(
         self,
@@ -73,6 +77,127 @@ class DiffusionConditioning(Module):
                     nn.Linear(token_z, token_transformer_heads, bias=False),
                 )
             )
+        self._folded_proj_cache: dict[str, dict] = {}
+        self.register_load_state_dict_post_hook(_invalidate_dc_cache_hook)
+
+    def invalidate_cache(self) -> None:
+        self._folded_proj_cache.clear()
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._folded_proj_cache.clear()
+        return super().train(mode)
+
+    def _apply(self, fn, recurse: bool = True):
+        self._folded_proj_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_folded_proj(self, name: str) -> dict | None:
+        layers = getattr(self, name)
+        if not layers:
+            return None
+        dev = layers[0][1].weight.device
+        if layers[0][1].weight.dtype == torch.float64:
+            return None
+        ver_entries = []
+        for seq in layers:
+            if not (
+                isinstance(seq, nn.Sequential)
+                and len(seq) == 2
+                and isinstance(seq[0], nn.LayerNorm)
+                and isinstance(seq[1], nn.Linear)
+                and seq[0].weight is not None
+                and seq[0].bias is not None
+                and seq[1].bias is None
+            ):
+                return None
+            if (
+                seq[0].weight.is_inference()
+                or seq[0].bias.is_inference()
+                or seq[1].weight.is_inference()
+            ):
+                # Unversioned inference tensors cannot safely invalidate in-place mutations.
+                return None
+            ver_entries.append(
+                (
+                    seq[0].weight.data_ptr(),
+                    seq[0].weight._version,
+                    seq[0].weight.dtype,
+                    seq[0].bias.data_ptr(),
+                    seq[0].bias._version,
+                    seq[0].bias.dtype,
+                    seq[1].weight.data_ptr(),
+                    seq[1].weight._version,
+                    seq[1].weight.dtype,
+                )
+            )
+        ver = tuple(ver_entries)
+        cached = self._folded_proj_cache.get(name)
+        if cached is not None and cached["device"] == dev and cached["ver"] == ver:
+            return cached
+        eps = float(layers[0][0].eps)
+        c_in = int(layers[0][1].in_features)
+        ws = []
+        bs = []
+        with torch.no_grad(), torch.autocast(device_type=dev.type, enabled=False):
+            for seq in layers:
+                if float(seq[0].eps) != eps or int(seq[1].in_features) != c_in:
+                    return None
+                w = seq[1].weight.detach().float()
+                ws.append(w * seq[0].weight.detach().float()[None, :])
+                bs.append(w @ seq[0].bias.detach().float())
+            w32 = torch.cat(ws, dim=0).contiguous()
+            b32 = torch.cat(bs, dim=0).contiguous()
+        entry = {
+            "device": dev,
+            "ver": ver,
+            "c_in": c_in,
+            "eps": eps,
+            "w32": w32,
+            "b32": b32,
+        }
+        self._folded_proj_cache[name] = entry
+        return entry
+
+    def _run_proj_list(
+        self, x: torch.Tensor, name: str, *, use_kernels: bool = True
+    ) -> torch.Tensor:
+        from boltzgen.model.kernels import fast_kernels_disabled
+
+        if (
+            use_kernels
+            and not self.training
+            and not torch.is_grad_enabled()
+            and x.dtype != torch.float64
+            and not fast_kernels_disabled()
+        ):
+            folded = self._get_folded_proj(name)
+            if folded is not None:
+                c_in = folded["c_in"]
+                eps = folded["eps"]
+                dev_type = "cuda" if x.is_cuda else "cpu"
+                lowp = None
+                if torch.is_autocast_enabled(dev_type):
+                    adt = torch.get_autocast_dtype(dev_type)
+                    if adt in (torch.bfloat16, torch.float16):
+                        lowp = adt
+                with torch.autocast(device_type=dev_type, enabled=False):
+                    # Always normalize in FP32 to match stock nn.LayerNorm under autocast.
+                    xhat = nn.functional.layer_norm(
+                        x.float(), (c_in,), None, None, eps
+                    )
+                    if lowp is not None:
+                        w = folded.get(("w", lowp))
+                        b = folded.get(("b", lowp))
+                        if w is None:
+                            w = folded[("w", lowp)] = folded["w32"].to(lowp)
+                            b = folded[("b", lowp)] = folded["b32"].to(lowp)
+                        return nn.functional.linear(xhat.to(lowp), w, b)
+                    out = nn.functional.linear(xhat, folded["w32"], folded["b32"])
+                    return out.to(x.dtype if x.is_floating_point() else torch.float32)
+
+        layers = getattr(self, name)
+        return torch.cat([layer(x) for layer in layers], dim=-1)
 
     def forward(
         self,
@@ -80,6 +205,8 @@ class DiffusionConditioning(Module):
         z_trunk,  # Float['b n n tz']
         relative_position_encoding,  # Float['b n n tz']
         feats,
+        *,
+        use_kernels: bool = False,
     ):
         z = self.pairwise_conditioner(
             z_trunk,
@@ -90,22 +217,18 @@ class DiffusionConditioning(Module):
             feats=feats,
             s_trunk=s_trunk,  # Float['b n ts'],
             z=z,  # Float['b n n tz'],
+            use_kernels=use_kernels,
         )
 
-        atom_enc_bias = []
-        for layer in self.atom_enc_proj_z:
-            atom_enc_bias.append(layer(p))
-        atom_enc_bias = torch.cat(atom_enc_bias, dim=-1)
-
-        atom_dec_bias = []
-        for layer in self.atom_dec_proj_z:
-            atom_dec_bias.append(layer(p))
-        atom_dec_bias = torch.cat(atom_dec_bias, dim=-1)
-
-        token_trans_bias = []
-        for layer in self.token_trans_proj_z:
-            token_trans_bias.append(layer(z))
-        token_trans_bias = torch.cat(token_trans_bias, dim=-1)
+        atom_enc_bias = self._run_proj_list(
+            p, "atom_enc_proj_z", use_kernels=use_kernels
+        )
+        atom_dec_bias = self._run_proj_list(
+            p, "atom_dec_proj_z", use_kernels=use_kernels
+        )
+        token_trans_bias = self._run_proj_list(
+            z, "token_trans_proj_z", use_kernels=use_kernels
+        )
 
         return (
             q,

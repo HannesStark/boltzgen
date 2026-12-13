@@ -727,21 +727,11 @@ def parse_polymer(  # noqa: C901, PLR0915, PLR0912
             else:  # noqa: RET507
                 res_name = "UNK"
 
-        # Load regular residues
-        ref_mol = get_mol(res_name, mols, moldir)
-        ref_mol = AllChem.RemoveHs(ref_mol, sanitize=False)
-
-        # Only use reference atoms set in constants
-        ref_name_to_atom = {a.GetProp("name"): a for a in ref_mol.GetAtoms()}
-        ref_atoms = [ref_name_to_atom[a] for a in const.ref_atoms[res_name]]
-
-        # Iterate, always in the same order
+        # Regular residues use the fixed canonical atom list directly without
+        # round-tripping an RDKit Mol / RemoveHs call per residue.
         atoms: List[ParsedAtom] = []
 
-        for ref_atom in ref_atoms:
-            # Get atom name
-            atom_name = ref_atom.GetProp("name")
-
+        for atom_name in const.ref_atoms[res_name]:
             # Get coordinates from PDB
             if atom_name in name_to_atom:
                 atom: gemmi.Atom = name_to_atom[atom_name]

@@ -10,10 +10,11 @@ Mainly it:
      and their config files in execution order.
 
 2) **Executes from YAML** when `execute_command(...)` is executed
-   - Each step is launched **as a subprocess** (`python main.py <config.yaml>`)
-     unless `--no_subprocess` is set (not the default).
-   - If `--no_subprocess` is specified, the config is instantiated in-process
-     and the `Task.run(...)` method is called directly.
+   - By default, each step is instantiated in-process and its `Task.run(...)`
+     method is called directly, reusing loaded Boltz models across compatible
+     steps (such as `folding` and `design_folding`).
+   - If `--subprocess` is specified, each step is instead launched as a
+     separate subprocess (`python main.py <config.yaml>`).
 
 The actual code that is exectued in each pipeline step is found in `main.py` which a wrapper for running the .run() function of our `Task` class.
 If you run the pipeline (for example via `boltzgen run design_spec.yaml ...`) then this function reads the yaml files of the individual pipeline steps and executes the pipeline steps.
@@ -33,6 +34,7 @@ import huggingface_hub
 import huggingface_hub.constants
 import argparse
 from dataclasses import dataclass
+import gc
 import shlex
 import subprocess
 import os
@@ -45,7 +47,7 @@ import sys
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from boltzgen.data.parse.table import read_metrics_table  # noqa: E402
@@ -430,8 +432,16 @@ def add_execute_core_arguments(p: argparse.ArgumentParser) -> None:
         "--no_subprocess",
         dest="subprocess",
         action="store_false",
-        help="Run each step in the main process. Will cause issues when devices >1.",
-        default=True,
+        help="Run every step in the main process. Will cause issues when devices >1.",
+        default=None,
+    )
+    p.add_argument(
+        "--subprocess",
+        dest="subprocess",
+        action="store_true",
+        help="Force running each step in a separate Python subprocess instead of "
+        "in-process single-device execution.",
+        default=None,
     )
     p.add_argument(
         "--steps",
@@ -625,11 +635,14 @@ def run_command(args: argparse.Namespace) -> None:
         print("No output directory specified. Exiting.")
         return
 
-    print("\n=== Configuring pipeline ===")
-    configure_command(args)
+    from boltzgen.task.esmfold2.runtime import resolved_python_cache
 
-    print("\n=== Executing pipeline ===")
-    execute_command(args)
+    with resolved_python_cache():
+        print("\n=== Configuring pipeline ===")
+        configure_command(args)
+
+        print("\n=== Executing pipeline ===")
+        execute_command(args)
 
 
 def download_command(args: argparse.Namespace) -> list[Path]:
@@ -840,6 +853,126 @@ def check_command(args: argparse.Namespace) -> None:
     check_design_specs(args, moldir, mols)
 
 
+def _can_run_in_process(config: omegaconf.DictConfig) -> bool:
+    """Return True when a pipeline step is safe to run in-process without DDP/SLURM."""
+    if bool(config.get("slurm", False)):
+        return False
+    trainer = config.get("trainer")
+    if trainer is not None:
+        num_nodes = trainer.get("num_nodes", 1)
+        if num_nodes != 1:
+            return False
+        devices = trainer.get("devices", 1)
+        if isinstance(devices, (list, tuple, omegaconf.ListConfig)):
+            if len(devices) != 1:
+                return False
+        elif devices != 1:
+            return False
+    return True
+
+
+def _predict_step_cache_key(config: omegaconf.DictConfig):
+    """Extract the model cache key for a single-device Predict step, or None."""
+    if config.get("_target_") != "boltzgen.task.predict.predict.Predict":
+        return None
+    if not _can_run_in_process(config):
+        return None
+    checkpoint = config.get("checkpoint")
+    if not checkpoint:
+        return None
+    override = config.get("override")
+    if override is not None and override.get("checkpoints"):
+        return None
+    from boltzgen.task.predict.predict import predict_model_cache_key
+
+    trainer_cfg = config.get("trainer") or {}
+    return predict_model_cache_key(
+        checkpoint=str(checkpoint),
+        use_ema=bool(config.get("use_ema", False)),
+        checkpoint_diffusion_conditioning=bool(
+            config.get("checkpoint_diffusion_conditioning", False)
+        ),
+        compile_pairformer=bool(config.get("compile_pairformer", False)),
+        compile_structure=bool(config.get("compile_structure", False)),
+        override=override,
+        trainer_precision=trainer_cfg.get("precision"),
+        trainer_accelerator=trainer_cfg.get("accelerator"),
+    )
+
+
+def _query_nvidia_gpus() -> List[Tuple[str, str, Tuple[int, int], float]]:
+    """Query visible NVIDIA GPUs via nvidia-smi without initializing a CUDA context.
+
+    Returns a list of ``(uuid, name, (cc_major, cc_minor), memory_mib)`` entries
+    filtered by ``CUDA_VISIBLE_DEVICES`` when set.
+    """
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        visible_raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
+        if not visible_raw or visible_raw in ("-1", "NoDevFiles", "none"):
+            return []
+    else:
+        visible_raw = None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=uuid,name,compute_cap,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    gpus: List[Tuple[str, str, Tuple[int, int], float]] = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        uuid = parts[0]
+        mem_str = parts[-1]
+        cc_str = parts[-2]
+        name = ", ".join(parts[1:-2])
+        try:
+            mem_mib = float(mem_str)
+            cc_parts = cc_str.split(".")
+            cc = (int(cc_parts[0]), int(cc_parts[1]) if len(cc_parts) > 1 else 0)
+        except ValueError:
+            continue
+        gpus.append((uuid, name, cc, mem_mib))
+    if not gpus or visible_raw is None:
+        return gpus
+    selected: List[Tuple[str, str, Tuple[int, int], float]] = []
+    for part in visible_raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token.startswith("-"):
+            break
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < len(gpus):
+                selected.append(gpus[idx])
+        else:
+            for gpu in gpus:
+                if gpu[0] == token or gpu[0].startswith(token):
+                    selected.append(gpu)
+                    break
+    return selected
+
+
+def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
+    """Return True when nvidia-smi reports a visible GPU under ``threshold_gib`` VRAM.
+
+    Uses ``nvidia-smi`` instead of ``torch.cuda`` so the parent CLI process does
+    not initialize a CUDA primary context before spawning an isolated GPU worker
+    such as ``esmfold2_scoring``.
+    """
+    gpus = _query_nvidia_gpus()
+    return bool(gpus) and min(g[3] for g in gpus) < threshold_gib * 1024.0
+
+
 def execute_command(args: argparse.Namespace) -> None:
     """
     Execute a **pre-configured binder design pipeline** from a directory of YAML files.
@@ -909,37 +1042,124 @@ def execute_command(args: argparse.Namespace) -> None:
             print(f"No steps found in {steps_yaml_path}")
         return
 
+    from boltzgen.task.predict.predict import (
+        predict_model_cache,
+        release_unused_cached_models,
+    )
+
+    subprocess_mode = getattr(args, "subprocess", None)
+    esmfold2_indices = [
+        i for i, (name, _) in enumerate(resolved_steps) if name == "esmfold2_scoring"
+    ]
+    last_esmfold2_idx = esmfold2_indices[-1] if esmfold2_indices else -1
+    avoid_parent_cuda_before_esmfold2 = (
+        subprocess_mode is None
+        and last_esmfold2_idx > 0
+        and _low_vram_gpu_detected()
+    )
+    loaded_configs: List[Optional[omegaconf.DictConfig]] = [
+        omegaconf.OmegaConf.load(config_path) if subprocess_mode is not True else None
+        for _, config_path in resolved_steps
+    ]
+    step_cache_keys = [
+        _predict_step_cache_key(cfg)
+        if cfg is not None
+        and not (avoid_parent_cuda_before_esmfold2 and idx0 < last_esmfold2_idx)
+        and (subprocess_mode is False or _can_run_in_process(cfg))
+        else None
+        for idx0, cfg in enumerate(loaded_configs)
+    ]
+
     total_steps = len(resolved_steps)
-    for index, (step_name, config_path) in enumerate(resolved_steps, start=1):
-        print("**************************************************")
-        print(f"Pipeline step {index} of {total_steps}: {step_name}")
+    prev_progress = os.environ.get("BOLTZGEN_PIPELINE_PROGRESS")
+    prev_step = os.environ.get("BOLTZGEN_PIPELINE_STEP")
+    try:
+        with predict_model_cache():
+            for idx0, (step_name, config_path) in enumerate(resolved_steps):
+                index = idx0 + 1
+                print("**************************************************")
+                print(f"Pipeline step {index} of {total_steps}: {step_name}")
 
-        os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = f"Step {index}/{total_steps}"
-        os.environ["BOLTZGEN_PIPELINE_STEP"] = step_name
+                os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = (
+                    f"Step {index}/{total_steps}"
+                )
+                os.environ["BOLTZGEN_PIPELINE_STEP"] = step_name
 
-        start = time.time()
-        if args.subprocess:
-            command = [
-                sys.executable,
-                str(main_script),
-                str(config_path),
-            ]
-            print(f"Running command: {shlex.join(command)}")
-            subprocess.check_call(command)
+                cfg = loaded_configs[idx0]
+                run_in_subprocess = (
+                    True
+                    if subprocess_mode is True
+                    else (
+                        False
+                        if subprocess_mode is False
+                        else (
+                            (avoid_parent_cuda_before_esmfold2 and idx0 < last_esmfold2_idx)
+                            or not _can_run_in_process(cfg)
+                        )
+                    )
+                )
+
+                # Retain a loaded model across steps ONLY when a subsequent
+                # consecutive/later in-process Predict step uses the exact same
+                # checkpoint and no GPU-heavy external subprocess (such as
+                # esmfold2_scoring) runs in between.
+                retain_keys = set()
+                for future_idx in range(idx0 + 1, total_steps):
+                    future_name = resolved_steps[future_idx][0]
+                    if future_name == "esmfold2_scoring":
+                        break
+                    fk = step_cache_keys[future_idx]
+                    if fk is not None:
+                        retain_keys.add(fk)
+
+                # Release any cached model before running a subprocess or
+                # external GPU worker so the child process gets full VRAM.
+                if run_in_subprocess or step_name == "esmfold2_scoring":
+                    release_unused_cached_models(set())
+                else:
+                    current_and_future = set(retain_keys)
+                    if step_cache_keys[idx0] is not None:
+                        current_and_future.add(step_cache_keys[idx0])
+                    release_unused_cached_models(current_and_future)
+                    # Inform Predict which keys to retain *after* this step finishes.
+                    from boltzgen.task.predict import predict as _predict_mod
+
+                    if _predict_mod._ACTIVE_MODEL_CACHE is not None:
+                        _predict_mod._ACTIVE_MODEL_CACHE["retain_keys"] = retain_keys
+
+                start = time.time()
+                if run_in_subprocess:
+                    command = [
+                        sys.executable,
+                        str(main_script),
+                        str(config_path),
+                    ]
+                    print(f"Running command: {shlex.join(command)}")
+                    subprocess.check_call(command)
+                else:
+                    task = hydra.utils.instantiate(cfg)
+                    if not isinstance(task, Task):
+                        raise TypeError("Config must be an instance of Task.")
+                    task.run(cfg)
+                    del task
+                    release_unused_cached_models(retain_keys)
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                elapsed = time.time() - start
+                print(
+                    f"✓ Step {step_name} completed successfully in {elapsed:.1f}s"
+                )
+    finally:
+        if prev_progress is None:
+            os.environ.pop("BOLTZGEN_PIPELINE_PROGRESS", None)
         else:
-            config = omegaconf.OmegaConf.load(config_path)
-            task = hydra.utils.instantiate(config)
-            if not isinstance(task, Task):
-                raise TypeError("Config must be an instance of Task.")
-            task.run(config)
-
-        elapsed = time.time() - start
-        print(f"✓ Step {step_name} completed successfully in {elapsed:.1f}s")
-
-    if "BOLTZGEN_PIPELINE_PROGRESS" in os.environ:
-        del os.environ["BOLTZGEN_PIPELINE_PROGRESS"]
-    if "BOLTZGEN_PIPELINE_STEP" in os.environ:
-        del os.environ["BOLTZGEN_PIPELINE_STEP"]
+            os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = prev_progress
+        if prev_step is None:
+            os.environ.pop("BOLTZGEN_PIPELINE_STEP", None)
+        else:
+            os.environ["BOLTZGEN_PIPELINE_STEP"] = prev_step
 
 
 #### Pipeline implementation ####
@@ -1025,13 +1245,26 @@ class BinderDesignPipeline:
         protocol = args.protocol
         use_solublempnn = _resolve_inverse_fold_model(args) == "solublempnn"
 
-        # Handle use_kernels argument
-        device_capability = (
-            torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+        # Handle use_kernels argument without initializing a parent CUDA primary
+        # context during configuration (so low-VRAM subprocess workers like
+        # esmfold2_scoring get 100% of GPU VRAM).
+        is_rocm = getattr(torch.version, "hip", None) is not None
+        nv_gpus = (
+            _query_nvidia_gpus()
+            if (not is_rocm and not torch.cuda.is_initialized())
+            else []
         )
+        if nv_gpus:
+            device_capability = nv_gpus[0][2]
+        else:
+            device_capability = (
+                torch.cuda.get_device_capability()
+                if torch.cuda.is_available()
+                else (0, 0)
+            )
         use_kernels = None
         if args.use_kernels == "auto":
-            use_kernels = device_capability[0] >= 8
+            use_kernels = (not is_rocm) and device_capability[0] >= 8
         elif args.use_kernels == "true":
             use_kernels = True
         elif args.use_kernels == "false":
@@ -1039,6 +1272,28 @@ class BinderDesignPipeline:
         else:
             raise ValueError(f"Invalid use_kernels value: {args.use_kernels}")
         print(f"Using kernels: {use_kernels} [device capability: {device_capability}]")
+        try:
+            from boltzgen.model.kernels import (
+                detect_gpu_profile,
+                format_gpu_profile,
+                gpu_profile_from_specs,
+                triton_available,
+            )
+
+            if nv_gpus:
+                _, gpu_name, gpu_cc, gpu_mib = nv_gpus[0]
+                profile = gpu_profile_from_specs(
+                    gpu_name,
+                    gpu_cc,
+                    int(gpu_mib * 1024 * 1024),
+                    0,
+                    triton_ok=triton_available(),
+                )
+            else:
+                profile = detect_gpu_profile()
+            print(format_gpu_profile(profile))
+        except Exception:  # noqa: BLE001
+            pass
 
         protocol_config = protocol_configs[protocol]
         print(f"Config overrides for protocol {protocol}: {protocol_config}")

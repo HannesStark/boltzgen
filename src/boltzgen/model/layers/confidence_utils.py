@@ -240,12 +240,20 @@ def compute_ptms(logits, x_preds, feats, multiplicity):
     ).values
 
     # compute design and target iPTM and PTM
-    if feats["design_mask"].sum()>0:
-        is_chain_design_token = feats["chain_design_mask"].float()
-        is_target_token = 1 - feats["chain_design_mask"].float()
+    if feats["design_mask"].sum() > 0:
+        is_chain_design_token = feats["chain_design_mask"].float().repeat_interleave(
+            multiplicity, 0
+        )
+        is_target_token = (1 - feats["chain_design_mask"].float()).repeat_interleave(
+            multiplicity, 0
+        )
     else:
-        is_chain_design_token = feats["design_mask"].float()
-        is_target_token = 1 - feats["design_mask"].float()
+        is_chain_design_token = feats["design_mask"].float().repeat_interleave(
+            multiplicity, 0
+        )
+        is_target_token = (1 - feats["design_mask"].float()).repeat_interleave(
+            multiplicity, 0
+        )
     design_iptm_mask = (
         maski[:, :, None]
         * mask_pad[:, None, :]
@@ -261,7 +269,7 @@ def compute_ptms(logits, x_preds, feats, multiplicity):
         dim=1,
     ).values
 
-    is_design_token = feats["design_mask"].float()
+    is_design_token = feats["design_mask"].float().repeat_interleave(multiplicity, 0)
     is_target_token = 1 - is_chain_design_token
 
     design_to_target_iptm_mask = (
@@ -341,20 +349,52 @@ def compute_ptms(logits, x_preds, feats, multiplicity):
         chain_pair_iptm[idx1] = chain_iptm
 
     # Compute mask of part of design that has an atom within X Angstrom of any target atom
-    x_pred_half = x_preds.bfloat16()
-    interact_mask = torch.zeros_like(feats["design_mask"])
+    x_pred_half = x_preds.bfloat16() if x_preds.is_cuda else x_preds.float()
+    bm_count = x_preds.shape[0]
+    interact_mask = torch.zeros(
+        (bm_count, feats["design_mask"].shape[1]),
+        dtype=torch.bool,
+        device=x_preds.device,
+    )
     if (
         is_chain_design_token.sum() > 0
         and (1 - is_chain_design_token.int()).sum() > 0
     ):
-        atom_chain_design_mask = (torch.bmm(    feats["atom_to_token"].bfloat16(),    feats["chain_design_mask"].bfloat16().unsqueeze(-1),).squeeze(-1).bool())
-        x_target = x_pred_half[~atom_chain_design_mask]
-        x_design = x_pred_half[atom_chain_design_mask]
-        dists = torch.cdist(x_target, x_design)
-        atom_interact_mask = torch.zeros_like(atom_chain_design_mask)
-        atom_interact_mask[atom_chain_design_mask] = (dists.min(0)[0] < 8).unsqueeze(0)
+        mm_dtype = torch.bfloat16 if x_preds.is_cuda else torch.float32
+        atom_chain_design_mask = (
+            torch.bmm(
+                feats["atom_to_token"].to(mm_dtype),
+                feats["chain_design_mask"].to(mm_dtype).unsqueeze(-1),
+            )
+            .squeeze(-1)
+            .bool()
+        )
+        atom_valid_mask = feats["atom_to_token"].any(dim=-1)
+        if "atom_pad_mask" in feats:
+            atom_valid_mask = atom_valid_mask & feats["atom_pad_mask"].bool()
         index = torch.argmax(feats["atom_to_token"].int(), dim=-1)
-        interact_mask.scatter_(dim=1, index=index, src=atom_interact_mask)
+        for sample_idx in range(bm_count):
+            src_b = sample_idx // multiplicity
+            valid_b = atom_valid_mask[src_b]
+            design_b = atom_chain_design_mask[src_b] & valid_b
+            target_b = (~atom_chain_design_mask[src_b]) & valid_b
+            x_target = x_pred_half[sample_idx][target_b]
+            x_design = x_pred_half[sample_idx][design_b]
+            if x_target.numel() == 0 or x_design.numel() == 0:
+                continue
+            dists = torch.cdist(x_target, x_design)
+            design_contacts = (dists.min(0)[0] < 8).to(torch.uint8)
+            token_contacts = torch.zeros(
+                interact_mask.shape[1], dtype=torch.uint8, device=x_preds.device
+            )
+            token_contacts.scatter_reduce_(
+                dim=0,
+                index=index[src_b][design_b],
+                src=design_contacts,
+                reduce="amax",
+                include_self=True,
+            )
+            interact_mask[sample_idx] = token_contacts.bool()
 
     # Compute interface interaction pTM values: iipTM
     # Any ptm of the design that is interacting with the target to anything in the target
@@ -431,8 +471,13 @@ class GaussianSmearing(torch.nn.Module):
     ):
         super().__init__()
         offset = torch.linspace(start, stop, num_gaussians)
+        step = (
+            torch.linspace(start, stop, num_gaussians, device="cpu")
+            if offset.is_meta
+            else offset
+        )
         self.num_gaussians = num_gaussians
-        self.coeff = -0.5 / (offset[1] - offset[0]).item() ** 2
+        self.coeff = -0.5 / (step[1] - step[0]).item() ** 2
         self.register_buffer("offset", offset)
 
     def forward(self, dist):

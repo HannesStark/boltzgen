@@ -1,9 +1,24 @@
 """Automatically provision ESMFold2 without changing BoltzGen's environment."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 
 from boltzgen.task.esmfold2.contract import ESM_VERSION
+
+_RESOLVED_PYTHON_CACHE: dict[tuple[str | None, bool], str] | None = None
+
+
+@contextmanager
+def resolved_python_cache():
+    """Reuse validated ESMFold2 interpreter lookups within one CLI invocation."""
+    global _RESOLVED_PYTHON_CACHE
+    prev = _RESOLVED_PYTHON_CACHE
+    _RESOLVED_PYTHON_CACHE = {}
+    try:
+        yield _RESOLVED_PYTHON_CACHE
+    finally:
+        _RESOLVED_PYTHON_CACHE = prev
 
 
 def resolve_python(python: str | None = None, *, require_cuda: bool = False) -> str:
@@ -13,6 +28,13 @@ def resolve_python(python: str | None = None, *, require_cuda: bool = False) -> 
     Its tool cache is independent of the active environment and current project.
     A caller-supplied interpreter remains available for managed/offline installs.
     """
+    requested_python = python
+    if _RESOLVED_PYTHON_CACHE is not None:
+        # A require_cuda=True validation also satisfies require_cuda=False.
+        for req in ((True,) if require_cuda else (False, True)):
+            cached_path = _RESOLVED_PYTHON_CACHE.get((requested_python, req))
+            if cached_path is not None:
+                return cached_path
     if python is None:
         from uv import find_uv_bin
 
@@ -89,6 +111,9 @@ def resolve_python(python: str | None = None, *, require_cuda: bool = False) -> 
             "cache. Managed installations may set --esmfold2_python."
         ) from exc
     resolved = result.stdout.strip().splitlines()[-1]
+    if _RESOLVED_PYTHON_CACHE is not None:
+        _RESOLVED_PYTHON_CACHE[(requested_python, require_cuda)] = resolved
+        _RESOLVED_PYTHON_CACHE[(resolved, require_cuda)] = resolved
     print(f"ESMFold2 runtime ready: {resolved}", flush=True)
     return resolved
 

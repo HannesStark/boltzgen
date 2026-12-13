@@ -23,6 +23,13 @@ from boltzgen.data.data import Input
 from boltzgen.data.select.protein import ProteinSelector
 
 
+def _spawn_rdkit_worker_init(_worker_id: int) -> None:
+    """Preserve RDKit atom/conformer properties when spawned workers return extra_mols."""
+    from rdkit import Chem
+
+    Chem.SetDefaultPickleProperties(Chem.PropertyPickleOptions.AllProps)
+
+
 @dataclass
 class DataConfig:
     """Data configuration."""
@@ -244,6 +251,38 @@ class PredictionDataset(torch.utils.data.Dataset):
         self.mols = {}
         self.parser = YamlDesignParser(mol_dir=self.moldir)
 
+    def __getstate__(self) -> dict:
+        from rdkit import Chem
+
+        state = self.__dict__.copy()
+        for attr in ("canonicals", "mols"):
+            val = state.get(attr)
+            if isinstance(val, dict):
+                state[attr] = {
+                    k: (
+                        v.ToBinary(Chem.PropertyPickleOptions.AllProps)
+                        if isinstance(v, Chem.Mol)
+                        else v
+                    )
+                    for k, v in val.items()
+                }
+        state["_serialized_mols_binary"] = True
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        from rdkit import Chem
+
+        is_bin = state.pop("_serialized_mols_binary", False)
+        if is_bin:
+            for attr in ("canonicals", "mols"):
+                val = state.get(attr)
+                if isinstance(val, dict):
+                    state[attr] = {
+                        k: (Chem.Mol(v) if isinstance(v, (bytes, bytearray)) else v)
+                        for k, v in val.items()
+                    }
+        self.__dict__.update(state)
+
     def __getitem__(self, idx: int) -> Dict:
         """Get an item from the dataset.
 
@@ -304,11 +343,8 @@ class PredictionDataset(torch.utils.data.Dataset):
         mol_names = set(tokenized.tokens["res_name"].tolist())
         mol_names = mol_names - set(self.canonicals.keys())
         mol_names = mol_names - set(parsed.extra_mols.keys())
-        if self.moldir is not None:
+        if mol_names and self.moldir is not None:
             molecules.update(load_molecules(self.moldir, mol_names))
-
-        mol_names = mol_names - set(molecules.keys())
-        molecules.update(load_molecules(self.moldir, mol_names))
         molecules.update(parsed.extra_mols)
 
         # Finalize input data
@@ -336,6 +372,7 @@ class PredictionDataset(torch.utils.data.Dataset):
             compute_affinity=self.compute_affinity,
             disulfide_prob=self.disulfide_prob,
             disulfide_on=self.disulfide_on,
+            compute_disto_target=False,
         )
 
         # transfer secondary structure conditioning
@@ -443,21 +480,28 @@ class FromYamlDataModule(pl.LightningDataModule):
         )
 
     def predict_dataloader(self) -> DataLoader:
-        """Get the training dataloader.
-
-        Returns
-        -------
-        DataLoader
-            The training dataloader.
-
-        """
+        """Get the prediction dataloader."""
+        num_workers = self.num_workers
+        mp_ctx = None
+        worker_init_fn = None
+        if num_workers > 0:
+            n_items = len(self.predict_set)
+            cuda_init = torch.cuda.is_available() and torch.cuda.is_initialized()
+            if n_items <= 1 or (cuda_init and n_items <= 4):
+                num_workers = 0
+            elif cuda_init:
+                mp_ctx = "spawn"
+        if num_workers > 0:
+            worker_init_fn = _spawn_rdkit_worker_init
         return DataLoader(
             self.predict_set,
             batch_size=self.batch_size,
-            num_workers=self.num_workers,
+            num_workers=num_workers,
             pin_memory=self.pin_memory,
             shuffle=False,
             collate_fn=collate,
+            multiprocessing_context=mp_ctx,
+            worker_init_fn=worker_init_fn,
         )
 
     def transfer_batch_to_device(

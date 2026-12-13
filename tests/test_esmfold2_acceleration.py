@@ -525,3 +525,55 @@ def test_repeated_requests_reuse_stream_without_resident_memory_growth():
             memory.append(torch.cuda.memory_allocated())
     assert len(set(streams)) == 1
     assert max(memory[1:]) - min(memory[1:]) < 2 * 1024**2, memory
+
+
+def test_persistent_oom_retry_restores_rng_state_for_exact_parity(monkeypatch) -> None:
+    """Persistent trunk OOM recovery must restore RNG state before retrying sample()."""
+    from types import MethodType
+
+    from boltzgen.task.esmfold2 import acceleration as accel_mod
+    from boltzgen.task.esmfold2.acceleration import AcceleratedInference
+    import esm.models.esmfold2.layers as esm_layers
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+            self.structure_head = torch.nn.Module()
+            self.structure_head.sample = MethodType(
+                esm_layers.DiffusionStructureHead.sample, self.structure_head
+            )
+            self.structure_head.diffusion_module = torch.nn.Module()
+            self.folding_trunk = torch.nn.Module()
+            self.confidence_head = torch.nn.Module()
+
+    calls = {"n": 0}
+
+    def fake_sample(head, shape):
+        calls["n"] += 1
+        noise = torch.randn(shape)
+        if calls["n"] == 1:
+            raise torch.cuda.OutOfMemoryError("simulated OOM after RNG draw")
+        return noise + torch.randn(shape)
+
+    monkeypatch.setattr(accel_mod, "sample_without_scalar_sync", fake_sample)
+    monkeypatch.setattr(accel_mod, "check_source", lambda *a, **kw: None)
+
+    torch.manual_seed(1234)
+    ref = torch.randn((4, 3)) + torch.randn((4, 3))
+    ref_next = torch.randn(3)
+
+    model = _FakeModel().eval()
+    ctrl = AcceleratedInference(model, persist_across_requests=True)
+    ctrl.configure()
+    ctrl.graphs["trunk"] = object()
+
+    torch.manual_seed(1234)
+    got = model.structure_head.sample((4, 3))
+    got_next = torch.randn(3)
+    ctrl.close()
+
+    assert calls["n"] == 2
+    assert "trunk" not in ctrl.graphs
+    assert torch.equal(got, ref)
+    assert torch.equal(got_next, ref_next)
