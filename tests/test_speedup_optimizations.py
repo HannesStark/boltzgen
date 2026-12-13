@@ -1,0 +1,1270 @@
+"""Regression and numerical-parity tests for pipeline speedup optimizations."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from boltzgen.data import const
+from boltzgen.model.kernels.atom import gather_keys_torch
+from boltzgen.model.layers import initialize as init_layers
+from boltzgen.model.models.boltz import _schedule_position
+from boltzgen.model.modules.confidence import ConfidenceModule
+from boltzgen.model.modules.diffusion_conditioning import DiffusionConditioning
+from boltzgen.model.modules.encoders import (
+    AtomEncoder,
+    SingleConditioning,
+    get_indexing_matrix,
+    single_to_keys,
+)
+from boltzgen.model.modules.masker import BoltzMasker
+from boltzgen.model.modules.trunk import (
+    MSAModule,
+    TemplateModule,
+    TokenDistanceModule,
+)
+from boltzgen.task.analyze.analyze_utils import (
+    compute_sasa,
+    structure_to_biotite_atoms,
+)
+from boltzgen.task.esmfold2.runtime import resolve_python, resolved_python_cache
+from boltzgen.task.predict.predict import (
+    predict_model_cache,
+    predict_model_cache_key,
+)
+
+
+class _MiniSpawnMolDataset(torch.utils.data.Dataset):
+    """Top-level picklable dataset for testing spawned DataLoader RDKit props."""
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, idx: int) -> dict:
+        from rdkit import Chem
+
+        m = Chem.MolFromSmiles("CCO")
+        m.SetProp("coord_generation", "rdkit")
+        m.GetAtomWithIdx(0).SetProp("name", f"C{idx + 1}")
+        return {"mol": m}
+
+
+def _identity_collate(xs):
+    return xs
+
+
+def test_schedule_position_ddp_disjoint_and_single_rank() -> None:
+    single = SimpleNamespace(_trainer=SimpleNamespace(world_size=1, global_rank=0))
+    assert [_schedule_position(single, i) for i in range(6)] == [0, 1, 2, 3, 4, 5]
+
+    world_size = 4
+    seen = []
+    for rank in range(world_size):
+        mod = SimpleNamespace(
+            _trainer=SimpleNamespace(world_size=world_size, global_rank=rank)
+        )
+        seen.extend(_schedule_position(mod, b) for b in range(5))
+    assert sorted(seen) == list(range(world_size * 5))
+
+    no_trainer = SimpleNamespace(inference_counter=7)
+    assert _schedule_position(no_trainer, 0) == 7
+
+
+def test_skip_weight_init_context_restores_state() -> None:
+    t = torch.full((4, 4), 123.0)
+    with init_layers.skip_weight_init() as skipped:
+        init_layers.lecun_normal_init_(t)
+        assert torch.all(t == 123.0)
+        assert len(skipped) == 1
+        assert skipped[0][0] is t
+    init_layers.lecun_normal_init_(t)
+    assert not torch.all(t == 123.0)
+
+
+def test_single_conditioning_split_matches_forward() -> None:
+    torch.manual_seed(0)
+    sc = SingleConditioning(
+        sigma_data=16.0, token_s=32, dim_fourier=16, num_transitions=2
+    ).eval()
+    times = torch.tensor([2.5, 2.5])
+    s_trunk = torch.randn(1, 12, 32)
+    s_inputs = torch.randn(1, 12, 32)
+    with torch.inference_mode():
+        s_ref, nf_ref = sc(
+            times, s_trunk.repeat_interleave(2, 0), s_inputs.repeat_interleave(2, 0)
+        )
+        s_base = sc.prepare_single_base(s_trunk=s_trunk, s_inputs=s_inputs)
+        s_fast, nf_fast = sc.forward_from_base(times[:1], s_base)
+    torch.testing.assert_close(s_fast, s_ref[:1], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(nf_fast, nf_ref[:1], atol=1e-5, rtol=1e-5)
+
+
+def test_gather_keys_matches_single_to_keys() -> None:
+    torch.manual_seed(1)
+    K = 5
+    M = K * 32
+    x = torch.randn(2, M, 24)
+    idx_mat = get_indexing_matrix(K, 32, 128, x.device)
+    ref = single_to_keys(x, idx_mat, 32, 128)
+    fast = gather_keys_torch(x, K)
+    assert torch.equal(fast, ref)
+
+
+def test_atom_encoder_eval_gather_matches_training_einsum() -> None:
+    torch.manual_seed(2)
+    B, N, M = 1, 10, 64
+    enc = AtomEncoder(
+        atom_s=16,
+        atom_z=8,
+        token_s=16,
+        token_z=8,
+        atoms_per_window_queries=32,
+        atoms_per_window_keys=128,
+        atom_feature_dim=3 + 1 + 4 + 4 * 64,
+        structure_prediction=True,
+    )
+    a2t = torch.zeros(B, M, N)
+    for i in range(M):
+        a2t[0, i, i * N // M] = 1.0
+    feats = {
+        "ref_pos": torch.randn(B, M, 3),
+        "ref_charge": torch.zeros(B, M),
+        "atom_pad_mask": torch.ones(B, M),
+        "ref_element": torch.zeros(B, M, 4),
+        "ref_atom_name_chars": torch.zeros(B, M, 4, 64),
+        "ref_space_uid": torch.arange(M).unsqueeze(0) // 6,
+        "atom_to_token": a2t,
+    }
+    s_trunk = torch.randn(B, N, 16)
+    z = torch.randn(B, N, N, 8)
+    with torch.no_grad():
+        enc.train()
+        q_tr, c_tr, p_tr, _ = enc(feats, s_trunk=s_trunk, z=z)
+        enc.eval()
+        q_ev, c_ev, p_ev, _ = enc(feats, s_trunk=s_trunk, z=z)
+    torch.testing.assert_close(q_ev, q_tr, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(c_ev, c_tr, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(p_ev, p_tr, atol=1e-5, rtol=1e-5)
+
+
+def test_diffusion_conditioning_folded_proj_and_invalidation() -> None:
+    torch.manual_seed(3)
+    dc = DiffusionConditioning(
+        token_s=16,
+        token_z=12,
+        atom_s=16,
+        atom_z=8,
+        atoms_per_window_queries=32,
+        atoms_per_window_keys=128,
+        atom_encoder_depth=2,
+        atom_encoder_heads=4,
+        token_transformer_depth=3,
+        token_transformer_heads=4,
+        atom_decoder_depth=2,
+        atom_decoder_heads=4,
+        atom_feature_dim=12,
+    ).eval()
+    x = torch.randn(1, 8, 8, 12)
+    with torch.inference_mode():
+        fast = dc._run_proj_list(x, "token_trans_proj_z")
+        ref = torch.cat([layer(x) for layer in dc.token_trans_proj_z], dim=-1)
+    torch.testing.assert_close(fast, ref, atol=1e-5, rtol=1e-5)
+
+    # Mutate weights in-place (simulating SGD step) -> implicit version check must invalidate.
+    with torch.no_grad():
+        dc.token_trans_proj_z[0][1].weight.add_(1.0)
+    with torch.inference_mode():
+        fast2 = dc._run_proj_list(x, "token_trans_proj_z")
+        ref2 = torch.cat([layer(x) for layer in dc.token_trans_proj_z], dim=-1)
+    torch.testing.assert_close(fast2, ref2, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(fast, fast2)
+
+    # EMA-style load_state_dict swap -> post-hook must invalidate automatically.
+    sd = {k: v.clone() for k, v in dc.state_dict().items()}
+    sd["token_trans_proj_z.0.1.weight"] = sd["token_trans_proj_z.0.1.weight"] * -2.0
+    dc.load_state_dict(sd)
+    with torch.inference_mode():
+        fast3 = dc._run_proj_list(x, "token_trans_proj_z")
+        ref3 = torch.cat([layer(x) for layer in dc.token_trans_proj_z], dim=-1)
+    torch.testing.assert_close(fast3, ref3, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(fast2, fast3)
+
+    # CPU BF16 autocast must not crash with mixed-dtype bias and must match ref dtype.
+    dc.invalidate_cache()
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+        fast_bf16 = dc._run_proj_list(x, "token_trans_proj_z")
+        ref_bf16 = torch.cat([layer(x) for layer in dc.token_trans_proj_z], dim=-1)
+    assert fast_bf16.dtype == ref_bf16.dtype
+    torch.testing.assert_close(fast_bf16.float(), ref_bf16.float(), atol=5e-2, rtol=5e-2)
+
+    # use_kernels=False bypasses folded projection.
+    dc.invalidate_cache()
+    with torch.inference_mode():
+        off_out = dc._run_proj_list(x, "token_trans_proj_z", use_kernels=False)
+    assert not dc._folded_proj_cache
+    torch.testing.assert_close(off_out, ref3, atol=1e-5, rtol=1e-5)
+
+    # Inference-created parameters (as in RefoldingValidator) must not crash on _version.
+    with torch.inference_mode():
+        dc_inf = DiffusionConditioning(
+            token_s=16,
+            token_z=12,
+            atom_s=16,
+            atom_z=8,
+            atoms_per_window_queries=32,
+            atoms_per_window_keys=128,
+            atom_encoder_depth=2,
+            atom_encoder_heads=4,
+            token_transformer_depth=2,
+            token_transformer_heads=4,
+            atom_decoder_depth=2,
+            atom_decoder_heads=4,
+            atom_feature_dim=12,
+        ).eval()
+        out_inf = dc_inf._run_proj_list(x, "token_trans_proj_z", use_kernels=True)
+        ref_inf = torch.cat([layer(x) for layer in dc_inf.token_trans_proj_z], dim=-1)
+    torch.testing.assert_close(out_inf, ref_inf, atol=1e-5, rtol=1e-5)
+
+    # FP64 inputs/weights preserve full FP64 accuracy and dtype.
+    dc64 = dc.double().eval()
+    x64 = 1e8 + torch.randn(1, 4, 4, 12, dtype=torch.float64)
+    with torch.inference_mode():
+        fast64 = dc64._run_proj_list(x64, "token_trans_proj_z", use_kernels=True)
+        ref64 = torch.cat([layer(x64) for layer in dc64.token_trans_proj_z], dim=-1)
+    assert fast64.dtype == torch.float64
+    torch.testing.assert_close(fast64, ref64, atol=1e-10, rtol=1e-10)
+
+    # Picklable hooks: DiffusionConditioning and PairformerModule must serialize cleanly.
+    import pickle
+    from boltzgen.model.layers.pairformer import PairformerModule
+
+    pickle.loads(pickle.dumps(dc.float()))
+    pf_small = PairformerModule(
+        token_s=16, token_z=8, num_blocks=1, num_heads=2, dropout=0.0,
+        pairwise_head_width=4, pairwise_num_heads=2,
+    )
+    pickle.loads(pickle.dumps(pf_small))
+
+
+def test_atom_encoder_preserves_training_autograd() -> None:
+    torch.manual_seed(7)
+    B, N, M = 1, 8, 64
+    enc = AtomEncoder(
+        atom_s=16,
+        atom_z=8,
+        token_s=16,
+        token_z=8,
+        atoms_per_window_queries=32,
+        atoms_per_window_keys=128,
+        atom_feature_dim=3 + 1 + 4 + 4 * 64,
+        structure_prediction=True,
+    ).train()
+    with torch.no_grad():
+        for param in enc.parameters():
+            param.normal_(0.0, 0.1)
+    a2t = torch.zeros(B, M, N)
+    for i in range(M):
+        a2t[0, i, i * N // M] = 1.0
+    feats = {
+        "ref_pos": torch.randn(B, M, 3),
+        "ref_charge": torch.zeros(B, M),
+        "atom_pad_mask": torch.ones(B, M),
+        "ref_element": torch.zeros(B, M, 4),
+        "ref_atom_name_chars": torch.zeros(B, M, 4, 64),
+        "ref_space_uid": torch.arange(M).unsqueeze(0) // 6,
+        "atom_to_token": a2t,
+    }
+    s_trunk = torch.randn(B, N, 16, requires_grad=True)
+    z = torch.randn(B, N, N, 8, requires_grad=True)
+    q, c, p, to_keys = enc(feats, s_trunk=s_trunk, z=z, use_kernels=True)
+    k_c = to_keys(c)
+    assert k_c.requires_grad
+    loss = (p.sum() + k_c.sum() + q.sum())
+    loss.backward()
+    assert s_trunk.grad is not None and s_trunk.grad.abs().sum() > 0
+    assert z.grad is not None and z.grad.abs().sum() > 0
+
+
+def test_attention_pair_bias_fp64_and_use_kernels_flag() -> None:
+    from boltzgen.model.layers.attention import AttentionPairBias
+
+    torch.manual_seed(9)
+    apb = AttentionPairBias(c_s=16, c_z=8, num_heads=4).double().eval()
+    s = torch.randn(1, 6, 16, dtype=torch.float64)
+    z = torch.randn(1, 6, 6, 8, dtype=torch.float64)
+    mask = torch.ones(1, 6, dtype=torch.float64)
+    with torch.inference_mode():
+        # Must not raise mixed-dtype LayerNorm error on FP64.
+        # (SDPA runs in float32 internally, proj_o runs in module dtype.)
+        bias_direct = apb.proj_z(z)
+        assert bias_direct.dtype == torch.float64
+        # With float32 weights, verify use_kernels=False and BF16 z fallback succeed.
+        apb32 = AttentionPairBias(c_s=16, c_z=8, num_heads=4).eval()
+        out_off = apb32(
+            s.float(), z.float(), mask.float(), s.float(), use_kernels=False
+        )
+        assert torch.isfinite(out_off).all()
+        out_bf16_z = apb32(
+            s.float(), z.bfloat16(), mask.float(), s.float(), use_kernels=False
+        )
+        assert torch.isfinite(out_bf16_z).all()
+        # Also verify MiniformerModule and PairformerLayer under BF16 autocast fallback.
+        from boltzgen.model.layers.miniformer import MiniformerModule
+        from boltzgen.model.layers.pairformer import PairformerLayer
+
+        mf = MiniformerModule(token_s=16, token_z=8, num_blocks=1, num_heads=4, dropout=0.0).eval()
+        pfl = PairformerLayer(
+            token_s=16, token_z=8, num_heads=4, dropout=0.0,
+            pairwise_head_width=4, pairwise_num_heads=2,
+        ).eval()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            s_mf, z_mf = mf(
+                s.float(),
+                z.float(),
+                mask.float(),
+                torch.ones(1, 6, 6),
+                use_kernels=False,
+            )
+            s_pf, z_pf = pfl(
+                s.float(),
+                z.float(),
+                mask.float(),
+                torch.ones(1, 6, 6),
+                use_kernels=False,
+            )
+        assert torch.isfinite(s_mf).all() and torch.isfinite(z_mf).all()
+        assert torch.isfinite(s_pf).all() and torch.isfinite(z_pf).all()
+
+
+def test_ligandmpnn_backward_attend_mask_batch_gt_1() -> None:
+    from boltzgen._vendor.ligandmpnn.model_utils import ProteinMPNN
+
+    torch.manual_seed(13)
+    model = ProteinMPNN(
+        node_features=16,
+        edge_features=16,
+        hidden_dim=16,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        k_neighbors=4,
+    ).eval()
+    L = 6
+    B_dec = 2
+    feature_dict = {
+        "X": torch.randn(1, L, 4, 3),
+        "S": torch.zeros(1, L, dtype=torch.long),
+        "mask": torch.ones(1, L),
+        "chain_mask": torch.ones(1, L),
+        "R_idx": torch.arange(L).unsqueeze(0),
+        "chain_labels": torch.zeros(1, L, dtype=torch.long),
+        "batch_size": B_dec,
+        "randn": torch.randn(B_dec, L),
+        "symmetry_residues": [[]],
+        "symmetry_weights": [[]],
+        "bias": torch.zeros(1, L, 21),
+        "temperature": 0.1,
+    }
+    with torch.inference_mode():
+        scored = model.score(feature_dict, use_sequence=True)
+        assert scored["logits"].shape == (B_dec, L, 21)
+        sampled = model.sample(feature_dict)
+        assert sampled["S"].shape == (B_dec, L)
+
+
+def test_confidence_compute_ptms_oom_triggers_sequential_fallback(
+    monkeypatch,
+) -> None:
+    from boltzgen.model.modules import confidence as conf_mod
+
+    torch.manual_seed(15)
+    B, N, M, mult = 1, 8, 8, 3
+    cm = ConfidenceModule(
+        token_s=16,
+        token_z=16,
+        pairformer_args={"num_blocks": 1, "num_heads": 4, "dropout": 0.0},
+        num_dist_bins=64,
+        max_dist=22,
+        add_s_to_z_prod=True,
+        add_s_input_to_s=True,
+        add_z_input_to_z=True,
+        confidence_args={"num_plddt_bins": 50, "num_pde_bins": 64, "num_pae_bins": 64},
+    ).eval()
+    eye = torch.eye(N).unsqueeze(0)
+    feats = {
+        "token_pad_mask": torch.ones(B, N),
+        "atom_pad_mask": torch.ones(B, M),
+        "atom_to_token": eye,
+        "token_to_rep_atom": eye,
+        "r_set_to_rep_atom": eye,
+        "asym_id": torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]]),
+        "design_mask": torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.bool),
+        "chain_design_mask": torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.bool),
+        "mol_type": torch.zeros(B, N, dtype=torch.long),
+        "frames_idx": torch.stack(
+            [
+                torch.arange(N),
+                (torch.arange(N) + 1) % N,
+                (torch.arange(N) + 2) % N,
+            ],
+            dim=-1,
+        ).unsqueeze(0),
+        "frame_resolved_mask": torch.ones(B, N),
+        "entity_id": torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]]),
+        "residue_index": torch.arange(N).unsqueeze(0),
+        "sym_id": torch.zeros(B, N, dtype=torch.long),
+        "token_index": torch.arange(N).unsqueeze(0),
+        "cyclic_period": torch.zeros(B, N, dtype=torch.long),
+        "token_bonds": torch.zeros(B, N, N, 1),
+    }
+    s_inputs = torch.randn(B, N, 16)
+    s = torch.randn(B, N, 16)
+    z = torch.randn(B, N, N, 16)
+    x_pred = torch.randn(mult, M, 3) * 5.0
+    disto = torch.randn(B, N, N, 64)
+
+    with torch.inference_mode():
+        seq_ref = cm(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred,
+            feats=feats,
+            pred_distogram_logits=disto,
+            multiplicity=mult,
+            run_sequentially=True,
+        )
+
+    real_compute_ptms = conf_mod.compute_ptms
+    oom_calls = []
+
+    def flaky_compute_ptms(pae_logits, x_p, f, m):
+        if m > 1:
+            oom_calls.append(m)
+            raise torch.cuda.OutOfMemoryError("simulated batched OOM")
+        return real_compute_ptms(pae_logits, x_p, f, m)
+
+    monkeypatch.setattr(conf_mod, "compute_ptms", flaky_compute_ptms)
+    with torch.inference_mode():
+        recovered = cm(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred,
+            feats=feats,
+            pred_distogram_logits=disto,
+            multiplicity=mult,
+            run_sequentially=False,
+        )
+    assert oom_calls == [mult]
+    torch.testing.assert_close(recovered["ptm"], seq_ref["ptm"], atol=1e-5, rtol=1e-5)
+    assert isinstance(recovered["pair_chains_iptm"], dict)
+
+    # Also verify 4D x_pred [1, mult, M, 3] recovers cleanly from OOM.
+    oom_calls.clear()
+    with torch.inference_mode():
+        recovered_4d = cm(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred.unsqueeze(0),
+            feats=feats,
+            pred_distogram_logits=disto,
+            multiplicity=mult,
+            run_sequentially=False,
+        )
+    assert oom_calls == [mult]
+    torch.testing.assert_close(recovered_4d["ptm"], seq_ref["ptm"], atol=1e-5, rtol=1e-5)
+
+
+def test_predict_cache_key_file_identity_and_keys_dict_out_save_traj(
+    tmp_path: Path,
+) -> None:
+    from boltzgen.task.predict.predict import Predict
+
+    ckpt = tmp_path / "model.ckpt"
+    ckpt.write_bytes(b"v1")
+    k1 = predict_model_cache_key(str(ckpt), True, False, False, False, {})
+    ckpt.write_bytes(b"v2-different-size")
+    k2 = predict_model_cache_key(str(ckpt), True, False, False, False, {})
+    assert k1 != k2
+
+    task = Predict(
+        data=None,
+        writer=SimpleNamespace(),
+        checkpoint=str(ckpt),
+        output=str(tmp_path),
+        name="t",
+        recycling_steps=0,
+        sampling_steps=1,
+        keys_dict_out=["coords_traj"],
+    )
+    assert task.predict_args["save_traj"] is True
+
+
+def test_spawn_rdkit_dataloader_preserves_extra_mols_and_parent_policy(
+    tmp_path: Path,
+) -> None:
+    import pickle
+    from rdkit import Chem
+    from torch.utils.data import DataLoader
+    from boltzgen.task.predict.data_from_generated import (
+        FromGeneratedDataset,
+        _spawn_rdkit_worker_init,
+    )
+
+    prev_props = Chem.GetDefaultPickleProperties()
+    Chem.SetDefaultPickleProperties(Chem.PropertyPickleOptions.NoProps)
+    try:
+        mol = Chem.MolFromSmiles("CCO")
+        mol.SetProp("coord_generation", "rdkit")
+        mol.GetAtomWithIdx(0).SetProp("name", "C1")
+
+        # Verify FromGeneratedDataset __getstate__/__setstate__ preserves canonicals props
+        # without changing parent global pickle properties.
+        ds = FromGeneratedDataset(
+            generated_paths=[],
+            metadata_paths=[],
+            native_paths=[],
+            canonicals={"ETH": mol},
+            moldir=tmp_path,
+            tokenizer=None,
+            featurizer=None,
+        )
+        restored = pickle.loads(pickle.dumps(ds))
+        assert restored.canonicals["ETH"].GetAtomWithIdx(0).GetProp("name") == "C1"
+        assert restored.canonicals["ETH"].GetProp("coord_generation") == "rdkit"
+        assert (
+            Chem.GetDefaultPickleProperties() == Chem.PropertyPickleOptions.NoProps
+        )
+
+        # Verify spawned worker init preserves extra_mols properties worker->parent.
+        loader = DataLoader(
+            _MiniSpawnMolDataset(),
+            batch_size=1,
+            num_workers=1,
+            collate_fn=_identity_collate,
+            multiprocessing_context="spawn",
+            worker_init_fn=_spawn_rdkit_worker_init,
+        )
+        batches = list(loader)
+        assert batches[0][0]["mol"].GetAtomWithIdx(0).GetProp("name") == "C1"
+        assert batches[0][0]["mol"].GetProp("coord_generation") == "rdkit"
+        assert (
+            Chem.GetDefaultPickleProperties() == Chem.PropertyPickleOptions.NoProps
+        )
+    finally:
+        Chem.SetDefaultPickleProperties(prev_props)
+
+
+def test_featurizer_disto_target_default_true_for_validation() -> None:
+    import inspect
+    from boltzgen.data.feature.featurizer import Featurizer
+
+    sig = inspect.signature(Featurizer.process)
+    assert "compute_disto_target" in sig.parameters
+    assert sig.parameters["compute_disto_target"].default is True
+
+
+def test_trunk_recycle_hoisting_parity() -> None:
+    torch.manual_seed(4)
+    B, N = 1, 8
+    pair_mask = torch.ones(B, N, N)
+    z = torch.randn(B, N, N, 16)
+
+    # TemplateModule empty skip
+    tm = TemplateModule(
+        template_dim=16, template_blocks=1, dropout=0.0, token_z=16
+    ).eval()
+    feats_empty = {
+        "template_mask": torch.zeros(B, 1, N),
+        "template_restype": torch.zeros(B, 1, N, const.num_tokens),
+        "template_frame_rot": torch.eye(3).view(1, 1, 1, 3, 3).expand(B, 1, N, 3, 3),
+        "template_frame_t": torch.zeros(B, 1, N, 3),
+        "template_mask_frame": torch.zeros(B, 1, N),
+        "template_cb": torch.zeros(B, 1, N, 3),
+        "template_ca": torch.zeros(B, 1, N, 3),
+        "template_mask_cb": torch.zeros(B, 1, N),
+        "visibility_ids": torch.zeros(B, 1, N),
+    }
+    with torch.inference_mode():
+        pre = tm.precompute_template_features(feats_empty, pair_mask)
+        assert pre == {"empty": True}
+        out_empty = tm(z, feats_empty, pair_mask, precomputed=pre)
+    assert torch.equal(out_empty, torch.zeros_like(z))
+
+    # TokenDistanceModule hoisting (both use_token_distance_feats=False and True)
+    for use_feats in (False, True):
+        tdm = TokenDistanceModule(
+            token_z=16,
+            token_distance_dim=16,
+            token_distance_blocks=1,
+            dropout=0.0,
+            use_token_distance_feats=use_feats,
+        ).eval()
+        if use_feats:
+            assert hasattr(tdm, "token_distance_encoder")
+        td_feats = {
+            "token_distance_mask": torch.ones(B, N, N),
+            "center_coords": torch.randn(B, N, 3) * 5.0,
+            "token_to_bb4_atoms": torch.eye(N * 4).view(1, N, 4, N * 4),
+            "coords": torch.randn(B, 1, N * 4, 3) * 5.0,
+        }
+        rel_pos = torch.randn(B, N, N, 16) if use_feats else None
+        with torch.inference_mode():
+            ref_td = tdm(z, td_feats, pair_mask, rel_pos)
+            pre_td = tdm.precompute_distance_features(td_feats, rel_pos)
+            fast_td = tdm(z, td_feats, pair_mask, rel_pos, precomputed_a_ij=pre_td)
+        torch.testing.assert_close(fast_td, ref_td, atol=1e-6, rtol=1e-6)
+
+    # MSAModule hoisting
+    msa_mod = MSAModule(
+        msa_s=16,
+        token_z=16,
+        token_s=16,
+        msa_blocks=1,
+        msa_dropout=0.0,
+        z_dropout=0.0,
+        use_paired_feature=False,
+    ).eval()
+    emb = torch.randn(B, N, 16)
+    msa_feats = {
+        "msa": torch.randint(0, const.num_tokens, (B, 1, N)),
+        "has_deletion": torch.zeros(B, 1, N),
+        "deletion_value": torch.zeros(B, 1, N),
+        "msa_mask": torch.ones(B, 1, N),
+        "token_pad_mask": torch.ones(B, N),
+    }
+    with torch.inference_mode():
+        ref_msa = msa_mod(z.clone(), emb, msa_feats)
+        pre_msa = msa_mod.precompute_msa_features(emb, msa_feats)
+        fast_msa = msa_mod(z.clone(), emb, msa_feats, precomputed=pre_msa)
+    torch.testing.assert_close(fast_msa, ref_msa, atol=1e-6, rtol=1e-6)
+
+
+def test_confidence_batched_matches_sequential_multiplicity() -> None:
+    torch.manual_seed(5)
+    B, N, M, mult = 1, 10, 10, 4
+    cm = ConfidenceModule(
+        token_s=16,
+        token_z=16,
+        pairformer_args={
+            "num_blocks": 1,
+            "num_heads": 4,
+            "dropout": 0.0,
+        },
+        num_dist_bins=64,
+        max_dist=22,
+        add_s_to_z_prod=True,
+        add_s_input_to_s=True,
+        add_z_input_to_z=True,
+        confidence_args={
+            "num_plddt_bins": 50,
+            "num_pde_bins": 64,
+            "num_pae_bins": 64,
+        },
+    ).eval()
+    eye = torch.eye(N).unsqueeze(0)
+    feats = {
+        "token_pad_mask": torch.ones(B, N),
+        "atom_pad_mask": torch.ones(B, M),
+        "atom_to_token": eye,
+        "token_to_rep_atom": eye,
+        "r_set_to_rep_atom": eye,
+        "asym_id": torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1, 1]]),
+        "design_mask": torch.tensor([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.bool),
+        "chain_design_mask": torch.tensor(
+            [[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.bool
+        ),
+        "mol_type": torch.zeros(B, N, dtype=torch.long),
+        "frames_idx": torch.arange(N).view(1, N, 1).expand(B, N, 3),
+        "frame_resolved_mask": torch.ones(B, N),
+        "entity_id": torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1, 1]]),
+        "residue_index": torch.arange(N).unsqueeze(0),
+        "sym_id": torch.zeros(B, N, dtype=torch.long),
+        "token_index": torch.arange(N).unsqueeze(0),
+        "cyclic_period": torch.zeros(B, N, dtype=torch.long),
+        "token_bonds": torch.zeros(B, N, N, 1),
+    }
+    s_inputs = torch.randn(B, N, 16)
+    s = torch.randn(B, N, 16)
+    z = torch.randn(B, N, N, 16)
+    x_pred = torch.randn(mult, M, 3) * 8.0
+    disto = torch.randn(B, N, N, 64)
+    with torch.inference_mode():
+        seq = cm(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred,
+            feats=feats,
+            pred_distogram_logits=disto,
+            multiplicity=mult,
+            run_sequentially=True,
+        )
+        bat = cm(
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            x_pred=x_pred,
+            feats=feats,
+            pred_distogram_logits=disto,
+            multiplicity=mult,
+            run_sequentially=False,
+        )
+    for key in (
+        "iptm",
+        "ptm",
+        "design_ptm",
+        "design_to_target_iptm",
+        "min_interaction_pae",
+        "min_design_to_target_pae",
+        "complex_plddt",
+        "plddt",
+        "pae",
+    ):
+        torch.testing.assert_close(bat[key], seq[key], atol=1e-4, rtol=1e-4)
+
+
+def test_boltz_masker_does_not_mutate_input_and_handles_single_token() -> None:
+    masker = BoltzMasker(mask=True, mask_backbone=False)
+    res_type = torch.zeros(1, 1, const.num_tokens)
+    res_type[0, 0, const.token_ids["ALA"]] = 1.0
+    batch = {
+        "id": ["sample_0"],
+        "structure_bonds": [],
+        "atom_to_token": torch.ones(1, 1, 1),
+        "token_to_rep_atom": torch.ones(1, 1, 1),
+        "r_set_to_rep_atom": torch.ones(1, 1, 1),
+        "token_to_bb4_atoms": torch.zeros(1, 1, 4),
+        "design_mask": torch.ones(1, 1, dtype=torch.bool),
+        "chain_design_mask": torch.ones(1, 1, dtype=torch.bool),
+        "backbone_mask": torch.ones(1, 1, dtype=torch.bool),
+        "mol_type": torch.zeros(1, 1, dtype=torch.long),
+        "res_type": res_type,
+        "res_type_clone": res_type.clone(),
+        "ccd": torch.zeros(1, 1, 1),
+        "ref_pos": torch.ones(1, 1, 3),
+        "ref_element": torch.ones(1, 1, const.num_elements),
+        "ref_atom_name_chars": torch.ones(1, 1, 4, 64),
+        "masked_ref_atom_name_chars": torch.zeros(1, 1, 4, 64),
+        "ref_charge": torch.ones(1, 1),
+        "ref_chirality": torch.zeros(1, 1, dtype=torch.long),
+        "ref_space_uid": torch.zeros(1, 1, dtype=torch.long),
+        "atom_resolved_mask": torch.ones(1, 1),
+        "atom_pad_mask": torch.ones(1, 1),
+        "fake_atom_mask": torch.zeros(1, 1),
+        "new_to_old_atomidx": torch.zeros(1, 1, dtype=torch.long),
+        "bfactor": torch.zeros(1, 1),
+        "plddt": torch.zeros(1, 1),
+        "token_resolved_mask": torch.ones(1, 1),
+        "token_pad_mask": torch.ones(1, 1),
+        "token_disto_mask": torch.ones(1, 1),
+        "token_pair_mask": torch.ones(1, 1, 1),
+        "token_index": torch.zeros(1, 1, dtype=torch.long),
+        "token_to_res": torch.zeros(1, 1, dtype=torch.long),
+        "residue_index": torch.zeros(1, 1, dtype=torch.long),
+        "is_standard": torch.ones(1, 1, dtype=torch.bool),
+        "asym_id": torch.zeros(1, 1, dtype=torch.long),
+        "entity_id": torch.zeros(1, 1, dtype=torch.long),
+        "sym_id": torch.zeros(1, 1, dtype=torch.long),
+        "cyclic": torch.zeros(1, 1, dtype=torch.long),
+        "modified": torch.zeros(1, 1, dtype=torch.long),
+        "structure_group": torch.zeros(1, 1, dtype=torch.long),
+        "method_feature": torch.zeros(1, 1, dtype=torch.long),
+        "temp_feature": torch.zeros(1, 1),
+        "ph_feature": torch.zeros(1, 1),
+        "msa": torch.zeros(1, 1, 1, dtype=torch.long),
+        "msa_mask": torch.ones(1, 1, 1),
+        "target_msa_mask": torch.zeros(1, 1),
+        "msa_paired": torch.zeros(1, 1, 1),
+        "has_deletion": torch.zeros(1, 1, 1),
+        "deletion_value": torch.zeros(1, 1, 1),
+        "deletion_mean": torch.zeros(1, 1),
+        "profile": torch.zeros(1, 1, const.num_tokens),
+        "contact_threshold": torch.zeros(1, 1, 1),
+        "contact_conditioning": torch.zeros(1, 1, 1, 5),
+        "binding_type": torch.zeros(1, 1, dtype=torch.long),
+        "ss_type": torch.zeros(1, 1, dtype=torch.long),
+        "token_bonds": torch.zeros(1, 1, 1, 1),
+        "type_bonds": torch.zeros(1, 1, 1, dtype=torch.long),
+        "coords": torch.zeros(1, 1, 1, 3),
+        "center_coords": torch.zeros(1, 1, 3),
+        "token_distance_mask": torch.zeros(1, 1, 1),
+        "symmetric_group": torch.zeros(1, 1, dtype=torch.long),
+        "feature_residue_index": torch.zeros(1, 1, dtype=torch.long),
+        "feature_asym_id": torch.zeros(1, 1, dtype=torch.long),
+        "design_ss_mask": torch.zeros(1, 1),
+    }
+    orig_ref_pos = batch["ref_pos"].clone()
+    out = masker(batch)
+    assert out["ref_pos"].shape == (1, 1, 3)
+    assert torch.equal(batch["ref_pos"], orig_ref_pos)
+    assert out["token_index"] is batch["token_index"]
+
+
+def test_predict_model_cache_key_and_resolved_python_cache(monkeypatch) -> None:
+    k1 = predict_model_cache_key("a.ckpt", True, False, False, False, {"use_kernels": True})
+    k2 = predict_model_cache_key("a.ckpt", True, False, False, False, {"use_kernels": True})
+    k3 = predict_model_cache_key("b.ckpt", True, False, False, False, {"use_kernels": True})
+    assert k1 == k2
+    assert k1 != k3
+
+    with predict_model_cache() as cache:
+        cache["models"][k1] = object()
+    assert not cache["models"]
+
+    import subprocess
+    from boltzgen.task.esmfold2 import runtime
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "/fake/esm/python\n")
+
+    monkeypatch.setattr(runtime.subprocess, "run", fake_run)
+    with resolved_python_cache():
+        p1 = resolve_python("/fake/esm/python", require_cuda=True)
+        p2 = resolve_python("/fake/esm/python", require_cuda=False)
+        p3 = resolve_python("/fake/esm/python", require_cuda=True)
+    assert p1 == p2 == p3 == "/fake/esm/python"
+    assert len(calls) == 1
+    # Outside context, no stale cache persists.
+    resolve_python("/fake/esm/python", require_cuda=False)
+    assert len(calls) == 2
+
+
+def test_kernels_license_files_bundled() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    kernels_dir = repo_root / "src/boltzgen/model/kernels"
+    assert (kernels_dir / "LICENSE.anthropic").is_file()
+    assert (kernels_dir / "NOTICE.md").is_file()
+    pyproject = (repo_root / "pyproject.toml").read_text()
+    assert "model/kernels/LICENSE.*" in pyproject
+    assert "model/kernels/NOTICE.md" in pyproject
+
+
+def test_gaussian_smearing_meta_device_parity() -> None:
+    from boltzgen.model.layers.confidence_utils import (
+        GaussianSmearing as ConfGS,
+    )
+    from boltzgen.model.modules.affinity import GaussianSmearing as AffGS
+    from boltzgen.model.modules.inverse_fold import GaussianSmearing as IfGS
+    from boltzgen.model.modules.utils import GaussianSmearing as UtilGS
+
+    for cls in (UtilGS, AffGS, IfGS, ConfGS):
+        ref = cls(start=0.0, stop=2.0, num_gaussians=16)
+        with torch.device("meta"):
+            meta_gs = cls(start=0.0, stop=2.0, num_gaussians=16)
+        assert meta_gs.coeff == ref.coeff
+
+
+def test_boltz_fast_meta_checkpoint_load_and_cow_safety(tmp_path: Path) -> None:
+    import hashlib
+    from boltzgen.model.models.boltz import Boltz
+
+    torch.manual_seed(11)
+    kwargs = dict(
+        atom_s=16,
+        atom_z=8,
+        token_s=16,
+        token_z=8,
+        num_bins=16,
+        training_args={
+            "recycling_steps": 0,
+            "sampling_steps": 1,
+            "diffusion_multiplicity": 1,
+            "diffusion_samples": 1,
+            "max_lr": 1e-4,
+            "weight_decay": 0.0,
+        },
+        validation_args={
+            "recycling_steps": 0,
+            "sampling_steps": 1,
+            "diffusion_samples": 1,
+        },
+        embedder_args={
+            "atom_encoder_depth": 1,
+            "atom_encoder_heads": 2,
+        },
+        msa_args={
+            "msa_s": 8,
+            "msa_blocks": 1,
+            "msa_dropout": 0.0,
+            "z_dropout": 0.0,
+            "use_paired_feature": False,
+        },
+        pairformer_args={
+            "num_blocks": 1,
+            "num_heads": 2,
+            "dropout": 0.0,
+            "pairwise_head_width": 4,
+            "pairwise_num_heads": 2,
+        },
+        score_model_args={
+            "sigma_data": 16,
+            "dim_fourier": 16,
+            "atom_encoder_depth": 1,
+            "atom_encoder_heads": 2,
+            "token_transformer_depth": 1,
+            "token_transformer_heads": 2,
+            "atom_decoder_depth": 1,
+            "atom_decoder_heads": 2,
+            "conditioning_transition_layers": 1,
+        },
+        diffusion_process_args={
+            "num_sampling_steps": 2,
+            "alignment_reverse_diff": True,
+        },
+        diffusion_loss_args={},
+        atom_feature_dim=3 + 1 + const.num_elements + 4 * 64,
+        use_miniformer=False,
+        validate_structure=True,
+        validators=None,
+        structure_prediction_training=False,
+    )
+    from omegaconf import OmegaConf
+
+    kwargs["training_args"] = OmegaConf.create(kwargs["training_args"])
+    kwargs["validation_args"] = OmegaConf.create(kwargs["validation_args"])
+    base = Boltz(**kwargs)
+    ckpt_path = tmp_path / "tiny_boltz.ckpt"
+    torch.save(
+        {
+            "state_dict": base.state_dict(),
+            "hyper_parameters": dict(base.hparams),
+            "pytorch-lightning_version": "2.0.0",
+        },
+        ckpt_path,
+    )
+    digest_before = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+
+    fast = Boltz.load_from_checkpoint(
+        ckpt_path, strict=True, map_location="cpu", weights_only=False
+    )
+    ref = super(Boltz, Boltz).load_from_checkpoint(
+        ckpt_path, strict=True, map_location="cpu", weights_only=False
+    )
+    assert not any(p.is_meta for p in fast.parameters())
+    assert not any(b.is_meta for b in fast.buffers())
+    for k, v in ref.state_dict().items():
+        assert torch.equal(fast.state_dict()[k], v), f"Mismatch on {k}"
+    for (n1, p1), (n2, p2) in zip(
+        fast.named_parameters(), ref.named_parameters(), strict=True
+    ):
+        assert n1 == n2 and p1.requires_grad == p2.requires_grad
+    for (n1, b1), (n2, b2) in zip(
+        fast.named_buffers(), ref.named_buffers(), strict=True
+    ):
+        assert n1 == n2 and torch.equal(b1, b2)
+
+    # Verify MAP_PRIVATE copy-on-write safety when mutating loaded weights on CPU.
+    with torch.no_grad():
+        next(fast.parameters()).add_(1.0)
+    assert hashlib.sha256(ckpt_path.read_bytes()).hexdigest() == digest_before
+
+    # Verify strict=False still works via fallback path.
+    non_strict = Boltz.load_from_checkpoint(
+        ckpt_path, strict=False, map_location="cpu", weights_only=False
+    )
+    assert not any(p.is_meta for p in non_strict.parameters())
+
+    # Verify FP16 saved checkpoint preserves FP32 declared parameter dtypes.
+    fp16_sd = {
+        k: (v.half() if v.is_floating_point() else v)
+        for k, v in base.state_dict().items()
+    }
+    fp16_path = tmp_path / "tiny_boltz_fp16.ckpt"
+    torch.save(
+        {
+            "state_dict": fp16_sd,
+            "hyper_parameters": dict(base.hparams),
+            "pytorch-lightning_version": "2.0.0",
+        },
+        fp16_path,
+    )
+    loaded_fp16 = Boltz.load_from_checkpoint(
+        fp16_path, strict=True, map_location="cpu", weights_only=False
+    )
+    for name, param in loaded_fp16.named_parameters():
+        assert param.dtype == base.state_dict()[name].dtype, name
+
+    # Verify load_checkpoint_weights remaps legacy .token_transformer_layers.0. keys.
+    legacy_sd = {}
+    target_key = None
+    for k, v in base.state_dict().items():
+        if ".token_transformer." in k:
+            legacy_k = k.replace(".token_transformer.", ".token_transformer_layers.0.")
+            legacy_sd[legacy_k] = torch.full_like(v, 3.25)
+            if target_key is None:
+                target_key = k
+        else:
+            legacy_sd[k] = v.clone()
+    assert target_key is not None
+    legacy_path = tmp_path / "legacy_swap.ckpt"
+    torch.save({"state_dict": legacy_sd}, legacy_path)
+    fast.load_checkpoint_weights(legacy_path)
+    assert torch.allclose(
+        fast.state_dict()[target_key],
+        torch.full_like(fast.state_dict()[target_key], 3.25),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_triton_kernels_parity_and_invalidation() -> None:
+    import torch.nn.functional as F
+
+    from boltzgen.model.kernels.atom import (
+        gather_keys,
+        get_packed_atom_weights,
+        prepare_atom_sample_pack,
+    )
+    from boltzgen.model.kernels.dit import (
+        fused_dit_forward,
+        get_packed_dit_weights,
+        invalidate_dit_cache,
+        prepare_token_bias,
+    )
+    from boltzgen.model.kernels.kabsch import weighted_rigid_align_fast
+    from boltzgen.model.kernels.pair_bias import fused_proj_z
+    from boltzgen.model.kernels.triattn import flash_triangle_attention
+    from boltzgen.model.modules.diffusion import AtomDiffusion, DiffusionTransformer
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+
+    # Kabsch proper rotation on reflection
+    p = torch.randn(4, 64, 3, device=device) * 5.0
+    r = p.clone()
+    r[..., 2] *= -1.0
+    w3d = torch.ones(4, 64, 1, device=device)
+    inv_w = torch.full((4, 1, 1), 1.0 / 64.0, device=device)
+    rb = torch.empty((4, 3, 3), device=device)
+    db = torch.empty((4,), device=device)
+    sb = torch.empty((4,), device=device)
+    out_k = weighted_rigid_align_fast(r, p, w3d, inv_w, rb, db, sb)
+    assert torch.isfinite(out_k).all()
+    assert torch.allclose(torch.linalg.det(rb.double()), torch.ones(4, device=device, dtype=torch.float64), atol=1e-4)
+
+    # Kabsch rank-1 collinear degeneracy along x, y, z axes and general integer outer products
+    for axis in range(3):
+        p_col = torch.zeros(2, 16, 3, device=device)
+        p_col[:, :, axis] = torch.linspace(-5.0, 5.0, 16, device=device)
+        r_col = p_col.clone()
+        w_col = torch.ones(2, 16, 1, device=device)
+        inv_col = torch.full((2, 1, 1), 1.0 / 16.0, device=device)
+        rb_c = torch.empty((2, 3, 3), device=device)
+        db_c = torch.empty((2,), device=device)
+        sb_c = torch.empty((2,), device=device)
+        aligned_c = weighted_rigid_align_fast(r_col, p_col, w_col, inv_col, rb_c, db_c, sb_c)
+        assert torch.isfinite(aligned_c).all()
+        rt_r = rb_c.double().transpose(-1, -2) @ rb_c.double()
+        eye3 = torch.eye(3, device=device, dtype=torch.float64).expand_as(rt_r)
+        assert torch.allclose(rt_r, eye3, atol=1e-5), f"Non-orthogonal R on axis {axis}: {rt_r}"
+        assert torch.allclose(
+            torch.linalg.det(rb_c.double()),
+            torch.ones(2, device=device, dtype=torch.float64),
+            atol=1e-5,
+        ), f"det(R) != +1 on axis {axis}: {torch.linalg.det(rb_c.double())}"
+
+    # General rank-1 collinear vectors (including the exact integer case H=[[-81,108,-36],[-81,108,-36],[0,0,0]])
+    a_vecs = torch.randint(-9, 10, (32, 3), device=device, dtype=torch.float32)
+    b_vecs = torch.randint(-9, 10, (32, 3), device=device, dtype=torch.float32)
+    a_vecs[0] = torch.tensor([-9.0, -9.0, 0.0], device=device)
+    b_vecs[0] = torch.tensor([9.0, -12.0, 4.0], device=device)
+    t_line = torch.tensor([-1.0, 1.0], device=device).view(1, 2, 1)
+    p_r1 = t_line * a_vecs.unsqueeze(1)
+    r_r1 = t_line * b_vecs.unsqueeze(1)
+    w_r1 = torch.ones(32, 2, 1, device=device)
+    inv_r1 = torch.full((32, 1, 1), 0.5, device=device)
+    rb_r1 = torch.empty((32, 3, 3), device=device)
+    db_r1 = torch.empty((32,), device=device)
+    sb_r1 = torch.empty((32,), device=device)
+    aligned_r1 = weighted_rigid_align_fast(r_r1, p_r1, w_r1, inv_r1, rb_r1, db_r1, sb_r1)
+    assert torch.isfinite(aligned_r1).all()
+    rt_r1 = rb_r1.double().transpose(-1, -2) @ rb_r1.double()
+    eye32 = torch.eye(3, device=device, dtype=torch.float64).expand_as(rt_r1)
+    assert torch.allclose(rt_r1, eye32, atol=1e-5), f"Rank-1 max ortho err: {(rt_r1 - eye32).abs().max()}"
+    assert torch.allclose(
+        torch.linalg.det(rb_r1.double()),
+        torch.ones(32, device=device, dtype=torch.float64),
+        atol=1e-5,
+    )
+
+    # pair_bias
+    z = torch.randn(1, 32, 32, 128, device=device, dtype=torch.bfloat16)
+    ln = torch.nn.LayerNorm(128).to(device=device, dtype=torch.bfloat16).eval()
+    lin = torch.nn.Linear(128, 4, bias=False).to(device=device, dtype=torch.bfloat16).eval()
+    out_pb = fused_proj_z(z, ln, lin)
+    ref_pb = F.linear(F.layer_norm(z.float(), (128,), ln.weight.float(), ln.bias.float(), 1e-5), lin.weight.float()).permute(0, 3, 1, 2)
+    torch.testing.assert_close(out_pb, ref_pb, atol=2e-2, rtol=2e-2)
+
+    # triattn numerical parity against PyTorch reference + bias shape guard
+    from boltzgen.model.kernels.triattn import flash_triattn_supported
+
+    q = torch.randn(1, 32, 4, 32, 32, device=device, dtype=torch.bfloat16) * 0.5
+    k = torch.randn(1, 32, 4, 32, 32, device=device, dtype=torch.bfloat16) * 0.5
+    v = torch.randn(1, 32, 4, 32, 32, device=device, dtype=torch.bfloat16) * 0.5
+    bias = torch.randn(1, 1, 4, 32, 32, device=device, dtype=torch.bfloat16) * 0.5
+    mask = torch.ones(1, 32, 1, 1, 32, device=device, dtype=torch.bool)
+    mask[:, :, :, :, -4:] = False
+    out_ta = flash_triangle_attention(q, k, v, bias, mask, scale=32**-0.5)
+    scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * (32**-0.5) + bias.float()
+    scores = scores.masked_fill(~mask, -1e9)
+    ref_ta = torch.matmul(torch.softmax(scores, dim=-1), v.float()).to(q.dtype)
+    torch.testing.assert_close(out_ta.float(), ref_ta.float(), atol=2e-2, rtol=2e-2)
+    assert not flash_triattn_supported(q, k, v, bias.expand(1, 32, 4, 32, 32))
+
+    # gather_keys must preserve autograd when grad is enabled on CUDA
+    xg = torch.randn(1, 64, 16, device=device, requires_grad=True)
+    yg = gather_keys(xg, 2, use_kernels=True)
+    assert yg.requires_grad
+    yg.sum().backward()
+    assert xg.grad is not None and xg.grad.abs().sum() > 0
+
+    # dit + s_to_a + cache invalidation (randomize zero-initialized final_init_ weights)
+    dit = DiffusionTransformer(
+        depth=2, heads=16, dim=768, dim_single_cond=768,
+        activation_checkpointing=False, use_qk_norm=False, post_layer_norm=False,
+    ).to(device).eval().requires_grad_(False)
+    with torch.no_grad():
+        for param in dit.parameters():
+            param.normal_(0.0, 0.05)
+    w1 = get_packed_dit_weights(dit, device)
+    a = torch.randn(2, 32, 768, device=device) * 0.5
+    s1 = torch.randn(1, 32, 768, device=device) * 0.5
+    s_to_a = torch.randn(1, 32, 768, device=device) * 0.25
+    bz = torch.randn(1, 32, 32, 32, device=device) * 0.2
+    m1 = torch.ones(1, 32, device=device)
+    pb = prepare_token_bias(bz, m1, w1)
+    with torch.inference_mode():
+        y1 = fused_dit_forward(w1, a, s1, pb, s_to_a=s_to_a)
+        dit.layers[0].adaln.s_scale.weight.add_(0.25)
+        # Implicit version check must repack without explicit invalidate_dit_cache().
+        w2 = get_packed_dit_weights(dit, device)
+        assert w2 is not w1
+        y2 = fused_dit_forward(w2, a, s1, pb, s_to_a=s_to_a)
+        ref2 = dit(
+            a + s_to_a.repeat_interleave(2, 0),
+            s1.repeat_interleave(2, 0),
+            bias=bz,
+            mask=m1.repeat_interleave(2, 0),
+            multiplicity=2,
+        )
+    assert not torch.allclose(y1, y2)
+    torch.testing.assert_close(y2.float(), ref2.float(), atol=0.1, rtol=0.05)
+
+    # Full DiffusionModule.forward_fast_step (ieee) + AtomDiffusion._sample_fast_graph
+    diff_mod = AtomDiffusion(
+        score_model_args=dict(
+            token_s=384,
+            atom_s=128,
+            atoms_per_window_queries=32,
+            atoms_per_window_keys=128,
+            sigma_data=16,
+            dim_fourier=256,
+            atom_encoder_depth=3,
+            atom_encoder_heads=4,
+            token_transformer_depth=2,
+            token_transformer_heads=16,
+            atom_decoder_depth=3,
+            atom_decoder_heads=4,
+            conditioning_transition_layers=1,
+        ),
+        num_sampling_steps=4,
+        alignment_reverse_diff=True,
+    ).to(device).eval().requires_grad_(False)
+    with torch.no_grad():
+        for param in diff_mod.parameters():
+            param.normal_(0.0, 0.03)
+    sm = diff_mod.score_model
+    B, N, M, mult = 1, 32, 256, 3
+    K = M // 32
+    a2t = torch.zeros(B, M, N, device=device)
+    for i in range(M):
+        a2t[0, i, i // 8] = 1.0
+    feats = {
+        "ref_pos": torch.randn(B, M, 3, device=device),
+        "atom_pad_mask": torch.ones(B, M, device=device),
+        "token_pad_mask": torch.ones(B, N, device=device),
+        "atom_to_token": a2t,
+    }
+    s_trunk = torch.randn(B, N, 384, device=device) * 0.5
+    s_inputs = torch.randn(B, N, 384, device=device) * 0.5
+    dc = {
+        "q": torch.randn(B, M, 128, device=device) * 0.5,
+        "c": torch.randn(B, M, 128, device=device) * 0.5,
+        "to_keys": lambda x: gather_keys(x, K),
+        "atom_enc_bias": torch.randn(B, K, 32, 128, 12, device=device) * 0.2,
+        "atom_dec_bias": torch.randn(B, K, 32, 128, 12, device=device) * 0.2,
+        "token_trans_bias": torch.randn(B, N, N, 2 * 16, device=device) * 0.2,
+    }
+    r_noisy = torch.randn(mult, M, 3, device=device)
+    times = torch.full((mult,), 0.25, device=device)
+    with torch.inference_mode():
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            ref_upd = sm(
+                s_inputs=s_inputs,
+                s_trunk=s_trunk,
+                r_noisy=r_noisy,
+                times=times,
+                feats=feats,
+                diffusion_conditioning=dc,
+                multiplicity=mult,
+            )["r_update"]
+            dit_w_tf32 = get_packed_dit_weights(sm.token_transformer, device, prec="tf32")
+            dit_pb_tf32 = prepare_token_bias(dc["token_trans_bias"], feats["token_pad_mask"], dit_w_tf32)
+            atom_w = get_packed_atom_weights(sm, device)
+            atom_pack_tf32 = prepare_atom_sample_pack(sm, feats, dc, prec="tf32")
+            s_base = sm.single_conditioner.prepare_single_base(s_trunk, s_inputs)
+            fast_upd_tf32 = sm.forward_fast_step(
+                s_base=s_base,
+                r_noisy=r_noisy,
+                times=times[:1],
+                dit_weights=dit_w_tf32,
+                dit_pb=dit_pb_tf32,
+                atom_weights=atom_w,
+                atom_pack=atom_pack_tf32,
+                multiplicity=mult,
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        torch.testing.assert_close(fast_upd_tf32, ref_upd, atol=2e-2, rtol=2e-2)
+
+        invalidate_dit_cache(sm.token_transformer)
+        torch.manual_seed(42)
+        torch.cuda.manual_seed_all(42)
+        g0 = diff_mod.sample(
+            atom_mask=feats["atom_pad_mask"],
+            num_sampling_steps=4,
+            multiplicity=mult,
+            s_trunk=s_trunk,
+            s_inputs=s_inputs,
+            feats=feats,
+            diffusion_conditioning=dc,
+            use_kernels=True,
+            save_traj=False,
+        )["sample_atom_coords"]
+        assert diff_mod._last_sample_fast_path_used
+        assert diff_mod._last_sample_used_cuda_graph
+        assert torch.isfinite(g0).all()
+        torch.manual_seed(42)
+        torch.cuda.manual_seed_all(42)
+        g1 = diff_mod.sample(
+            atom_mask=feats["atom_pad_mask"],
+            num_sampling_steps=4,
+            multiplicity=mult,
+            s_trunk=s_trunk,
+            s_inputs=s_inputs,
+            feats=feats,
+            diffusion_conditioning=dc,
+            use_kernels=True,
+            save_traj=False,
+        )["sample_atom_coords"]
+        assert torch.equal(g0, g1)

@@ -10,10 +10,11 @@ Mainly it:
      and their config files in execution order.
 
 2) **Executes from YAML** when `execute_command(...)` is executed
-   - Each step is launched **as a subprocess** (`python main.py <config.yaml>`)
-     unless `--no_subprocess` is set (not the default).
-   - If `--no_subprocess` is specified, the config is instantiated in-process
-     and the `Task.run(...)` method is called directly.
+   - By default, each step is instantiated in-process and its `Task.run(...)`
+     method is called directly, reusing loaded Boltz models across compatible
+     steps (such as `folding` and `design_folding`).
+   - If `--subprocess` is specified, each step is instead launched as a
+     separate subprocess (`python main.py <config.yaml>`).
 
 The actual code that is exectued in each pipeline step is found in `main.py` which a wrapper for running the .run() function of our `Task` class.
 If you run the pipeline (for example via `boltzgen run design_spec.yaml ...`) then this function reads the yaml files of the individual pipeline steps and executes the pipeline steps.
@@ -33,6 +34,7 @@ import huggingface_hub
 import huggingface_hub.constants
 import argparse
 from dataclasses import dataclass
+import gc
 import shlex
 import subprocess
 import os
@@ -430,8 +432,16 @@ def add_execute_core_arguments(p: argparse.ArgumentParser) -> None:
         "--no_subprocess",
         dest="subprocess",
         action="store_false",
-        help="Run each step in the main process. Will cause issues when devices >1.",
-        default=True,
+        help="Run every step in the main process. Will cause issues when devices >1.",
+        default=None,
+    )
+    p.add_argument(
+        "--subprocess",
+        dest="subprocess",
+        action="store_true",
+        help="Force running each step in a separate Python subprocess instead of "
+        "in-process single-device execution.",
+        default=None,
     )
     p.add_argument(
         "--steps",
@@ -625,11 +635,14 @@ def run_command(args: argparse.Namespace) -> None:
         print("No output directory specified. Exiting.")
         return
 
-    print("\n=== Configuring pipeline ===")
-    configure_command(args)
+    from boltzgen.task.esmfold2.runtime import resolved_python_cache
 
-    print("\n=== Executing pipeline ===")
-    execute_command(args)
+    with resolved_python_cache():
+        print("\n=== Configuring pipeline ===")
+        configure_command(args)
+
+        print("\n=== Executing pipeline ===")
+        execute_command(args)
 
 
 def download_command(args: argparse.Namespace) -> list[Path]:
@@ -840,6 +853,50 @@ def check_command(args: argparse.Namespace) -> None:
     check_design_specs(args, moldir, mols)
 
 
+def _can_run_in_process(config: omegaconf.DictConfig) -> bool:
+    """Return True when a pipeline step is safe to run in-process without DDP/SLURM."""
+    if bool(config.get("slurm", False)):
+        return False
+    trainer = config.get("trainer")
+    if trainer is not None:
+        num_nodes = trainer.get("num_nodes", 1)
+        if num_nodes != 1:
+            return False
+        devices = trainer.get("devices", 1)
+        if isinstance(devices, (list, tuple, omegaconf.ListConfig)):
+            if len(devices) != 1:
+                return False
+        elif devices != 1:
+            return False
+    return True
+
+
+def _predict_step_cache_key(config: omegaconf.DictConfig):
+    """Extract the model cache key for a single-device Predict step, or None."""
+    if config.get("_target_") != "boltzgen.task.predict.predict.Predict":
+        return None
+    if not _can_run_in_process(config):
+        return None
+    checkpoint = config.get("checkpoint")
+    if not checkpoint:
+        return None
+    override = config.get("override")
+    if override is not None and override.get("checkpoints"):
+        return None
+    from boltzgen.task.predict.predict import predict_model_cache_key
+
+    return predict_model_cache_key(
+        checkpoint=str(checkpoint),
+        use_ema=bool(config.get("use_ema", False)),
+        checkpoint_diffusion_conditioning=bool(
+            config.get("checkpoint_diffusion_conditioning", False)
+        ),
+        compile_pairformer=bool(config.get("compile_pairformer", False)),
+        compile_structure=bool(config.get("compile_structure", False)),
+        override=override,
+    )
+
+
 def execute_command(args: argparse.Namespace) -> None:
     """
     Execute a **pre-configured binder design pipeline** from a directory of YAML files.
@@ -909,37 +966,104 @@ def execute_command(args: argparse.Namespace) -> None:
             print(f"No steps found in {steps_yaml_path}")
         return
 
+    from boltzgen.task.predict.predict import (
+        predict_model_cache,
+        release_unused_cached_models,
+    )
+
+    subprocess_mode = getattr(args, "subprocess", None)
+    loaded_configs: List[Optional[omegaconf.DictConfig]] = [
+        omegaconf.OmegaConf.load(config_path) if subprocess_mode is not True else None
+        for _, config_path in resolved_steps
+    ]
+    step_cache_keys = [
+        _predict_step_cache_key(cfg)
+        if cfg is not None and (subprocess_mode is False or _can_run_in_process(cfg))
+        else None
+        for cfg in loaded_configs
+    ]
+
     total_steps = len(resolved_steps)
-    for index, (step_name, config_path) in enumerate(resolved_steps, start=1):
-        print("**************************************************")
-        print(f"Pipeline step {index} of {total_steps}: {step_name}")
+    try:
+        with predict_model_cache():
+            for idx0, (step_name, config_path) in enumerate(resolved_steps):
+                index = idx0 + 1
+                print("**************************************************")
+                print(f"Pipeline step {index} of {total_steps}: {step_name}")
 
-        os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = f"Step {index}/{total_steps}"
-        os.environ["BOLTZGEN_PIPELINE_STEP"] = step_name
+                os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = (
+                    f"Step {index}/{total_steps}"
+                )
+                os.environ["BOLTZGEN_PIPELINE_STEP"] = step_name
 
-        start = time.time()
-        if args.subprocess:
-            command = [
-                sys.executable,
-                str(main_script),
-                str(config_path),
-            ]
-            print(f"Running command: {shlex.join(command)}")
-            subprocess.check_call(command)
-        else:
-            config = omegaconf.OmegaConf.load(config_path)
-            task = hydra.utils.instantiate(config)
-            if not isinstance(task, Task):
-                raise TypeError("Config must be an instance of Task.")
-            task.run(config)
+                cfg = loaded_configs[idx0]
+                run_in_subprocess = (
+                    True
+                    if subprocess_mode is True
+                    else (
+                        False
+                        if subprocess_mode is False
+                        else not _can_run_in_process(cfg)
+                    )
+                )
 
-        elapsed = time.time() - start
-        print(f"✓ Step {step_name} completed successfully in {elapsed:.1f}s")
+                # Retain a loaded model across steps ONLY when a subsequent
+                # consecutive/later in-process Predict step uses the exact same
+                # checkpoint and no GPU-heavy external subprocess (such as
+                # esmfold2_scoring) runs in between.
+                retain_keys = set()
+                for future_idx in range(idx0 + 1, total_steps):
+                    future_name = resolved_steps[future_idx][0]
+                    if future_name == "esmfold2_scoring":
+                        break
+                    fk = step_cache_keys[future_idx]
+                    if fk is not None:
+                        retain_keys.add(fk)
 
-    if "BOLTZGEN_PIPELINE_PROGRESS" in os.environ:
-        del os.environ["BOLTZGEN_PIPELINE_PROGRESS"]
-    if "BOLTZGEN_PIPELINE_STEP" in os.environ:
-        del os.environ["BOLTZGEN_PIPELINE_STEP"]
+                # Release any cached model before running a subprocess or
+                # external GPU worker so the child process gets full VRAM.
+                if run_in_subprocess or step_name == "esmfold2_scoring":
+                    release_unused_cached_models(set())
+                else:
+                    current_and_future = set(retain_keys)
+                    if step_cache_keys[idx0] is not None:
+                        current_and_future.add(step_cache_keys[idx0])
+                    release_unused_cached_models(current_and_future)
+                    # Inform Predict which keys to retain *after* this step finishes.
+                    from boltzgen.task.predict import predict as _predict_mod
+
+                    if _predict_mod._ACTIVE_MODEL_CACHE is not None:
+                        _predict_mod._ACTIVE_MODEL_CACHE["retain_keys"] = retain_keys
+
+                start = time.time()
+                if run_in_subprocess:
+                    command = [
+                        sys.executable,
+                        str(main_script),
+                        str(config_path),
+                    ]
+                    print(f"Running command: {shlex.join(command)}")
+                    subprocess.check_call(command)
+                else:
+                    task = hydra.utils.instantiate(cfg)
+                    if not isinstance(task, Task):
+                        raise TypeError("Config must be an instance of Task.")
+                    task.run(cfg)
+                    del task
+                    release_unused_cached_models(retain_keys)
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                elapsed = time.time() - start
+                print(
+                    f"✓ Step {step_name} completed successfully in {elapsed:.1f}s"
+                )
+    finally:
+        if "BOLTZGEN_PIPELINE_PROGRESS" in os.environ:
+            del os.environ["BOLTZGEN_PIPELINE_PROGRESS"]
+        if "BOLTZGEN_PIPELINE_STEP" in os.environ:
+            del os.environ["BOLTZGEN_PIPELINE_STEP"]
 
 
 #### Pipeline implementation ####

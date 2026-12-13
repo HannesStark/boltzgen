@@ -169,32 +169,44 @@ class SingleConditioning(Module):
 
         self.transitions = transitions
 
+    def prepare_single_base(
+        self,
+        s_trunk,  # Float['b n ts'],
+        s_inputs,  # Float['b n ts'],
+    ):  # -> Float['b n tfmr_s']:
+        """Compute step-invariant prefix of SingleConditioning once per sample()."""
+        s = torch.cat((s_trunk, s_inputs), dim=-1)
+        s = self.norm_single(s)
+        if self.token_s_to_tfmr_s is not None:
+            s = self.token_s_to_tfmr_s(s)
+        return self.single_embed(s)
+
+    def forward_from_base(
+        self,
+        times,  # Float['b'],
+        s_base,  # Float['b n tfmr_s'],
+    ):  # -> Tuple[Float['b n tfmr_s'], Optional[Float['b dim_fourier']]]:
+        s = s_base
+        normed_fourier = None
+        if not self.disable_times:
+            fourier_embed = self.fourier_embed(times)
+            normed_fourier = self.norm_fourier(fourier_embed)
+            fourier_to_single = self.fourier_to_single(normed_fourier)
+            s = rearrange(fourier_to_single, "b d -> b 1 d") + s
+
+        for transition in self.transitions:
+            s = transition(s) + s
+
+        return s, normed_fourier
+
     def forward(
         self,
         times,  # Float[' b'],
         s_trunk,  # Float['b n ts'],
         s_inputs,  # Float['b n ts'],
     ):  # -> Float['b n 2ts']:
-        s = torch.cat((s_trunk, s_inputs), dim=-1)
-        s = self.norm_single(s)
-
-        if self.token_s_to_tfmr_s is not None:
-            s = self.token_s_to_tfmr_s(s)
-
-        s = self.single_embed(s)
-        if not self.disable_times:
-            fourier_embed = self.fourier_embed(
-                times
-            )  # note: sigma rescaling done in diffusion module
-            normed_fourier = self.norm_fourier(fourier_embed)
-            fourier_to_single = self.fourier_to_single(normed_fourier)
-
-            s = rearrange(fourier_to_single, "b d -> b 1 d") + s
-
-        for transition in self.transitions:
-            s = transition(s) + s
-
-        return s, normed_fourier if not self.disable_times else None
+        s_base = self.prepare_single_base(s_trunk, s_inputs)
+        return self.forward_from_base(times, s_base)
 
 
 class PairwiseConditioning(Module):
@@ -471,6 +483,7 @@ class AtomEncoder(Module):
         feats,
         s_trunk=None,  # Float['bm n ts'],
         z=None,  # Float['bm n n tz'],
+        use_kernels: bool = False,
     ):
         with torch.autocast("cuda", enabled=False):
             B, N, _ = feats["ref_pos"].shape
@@ -494,10 +507,15 @@ class AtomEncoder(Module):
         W, H = self.atoms_per_window_queries, self.atoms_per_window_keys
         B, N = c.shape[:2]
         K = N // W
-        keys_indexing_matrix = get_indexing_matrix(K, W, H, c.device)
-        to_keys = partial(
-            single_to_keys, indexing_matrix=keys_indexing_matrix, W=W, H=H
-        )
+        if W == 32 and H == 128 and N == K * W:
+            from boltzgen.model.kernels.atom import gather_keys as _gather_keys
+
+            to_keys = partial(_gather_keys, K=K, use_kernels=use_kernels)
+        else:
+            keys_indexing_matrix = get_indexing_matrix(K, W, H, c.device)
+            to_keys = partial(
+                single_to_keys, indexing_matrix=keys_indexing_matrix, W=W, H=H
+            )
 
         atom_ref_pos_queries = atom_ref_pos.view(B, K, W, 1, 3)
         atom_ref_pos_keys = to_keys(atom_ref_pos).view(B, K, 1, H, 3)
@@ -532,16 +550,46 @@ class AtomEncoder(Module):
             s_to_c = torch.bmm(atom_to_token, s_to_c)
             c = c + s_to_c.to(c)
 
-            atom_to_token_queries = atom_to_token.view(B, K, W, atom_to_token.shape[-1])
-            atom_to_token_keys = to_keys(atom_to_token)
             z_to_p = self.z_to_p_trans(z.float())
-            z_to_p = torch.einsum(
-                "bijd,bwki,bwlj->bwkld",
-                z_to_p,
-                atom_to_token_queries,
-                atom_to_token_keys,
-            )
-            p = p + z_to_p.to(p)
+            row_sum = atom_to_token.sum(dim=-1)
+            tok_idx = atom_to_token.argmax(dim=-1)  # [B, M]
+            valid_atom = row_sum > 0.5  # [B, M]
+            # Fast O(B*K*W*H*d) gather equivalent to the one-hot 5D einsum.
+            if not self.training:
+                tok_q = tok_idx.view(B, K, W, 1)
+                valid_q = valid_atom.view(B, K, W, 1)
+                if W == 32 and H == 128 and N == K * W:
+                    from boltzgen.model.kernels.atom import key_index as _key_index
+
+                    k_src = _key_index(K, c.device)  # [K * 128]
+                    k_in_bounds = k_src >= 0
+                    k_safe = k_src.clamp(min=0)
+                    tok_k = tok_idx[:, k_safe].view(B, K, 1, H)
+                    valid_k = (valid_atom[:, k_safe] & k_in_bounds[None, :]).view(
+                        B, K, 1, H
+                    )
+                else:
+                    a2t_k = to_keys(atom_to_token)
+                    tok_k = a2t_k.argmax(dim=-1).view(B, K, 1, H)
+                    valid_k = (a2t_k.sum(dim=-1) > 0.5).view(B, K, 1, H)
+                b_idx = torch.arange(B, device=c.device).view(B, 1, 1, 1)
+                z_gathered = z_to_p[b_idx, tok_q, tok_k]
+                z_gathered = z_gathered * (valid_q & valid_k).unsqueeze(-1).to(
+                    z_gathered.dtype
+                )
+                p = p + z_gathered.to(p)
+            else:
+                atom_to_token_queries = atom_to_token.view(
+                    B, K, W, atom_to_token.shape[-1]
+                )
+                atom_to_token_keys = to_keys(atom_to_token)
+                z_to_p = torch.einsum(
+                    "bijd,bwki,bwlj->bwkld",
+                    z_to_p,
+                    atom_to_token_queries,
+                    atom_to_token_keys,
+                )
+                p = p + z_to_p.to(p)
 
         p = p + self.c_to_p_trans_q(c.view(B, K, W, 1, c.shape[-1]))
         p = p + self.c_to_p_trans_k(to_keys(c).view(B, K, 1, H, c.shape[-1]))

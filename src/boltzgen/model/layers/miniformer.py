@@ -59,9 +59,11 @@ class MiniformerModule(nn.Module):
     ) -> Tuple[Tensor, Tensor]:
         for layer in self.layers:
             if self.activation_checkpointing:
-                s, z = torch.utils.checkpoint.checkpoint(layer, s, z, mask, pair_mask)
+                s, z = torch.utils.checkpoint.checkpoint(
+                    layer, s, z, mask, pair_mask, use_kernels
+                )
             else:
-                s, z = layer(s, z, mask, pair_mask)
+                s, z = layer(s, z, mask, pair_mask, use_kernels=use_kernels)
         return s, z
 
 
@@ -115,15 +117,22 @@ class MiniformerLayer(nn.Module):
             z = z + s_to_z
 
         # Compute pairwise stack
-        dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
-        z = z + dropout * self.triangular(z, mask=pair_mask)
+        if self.training:
+            dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
+            z = z + dropout * self.triangular(z, mask=pair_mask)
+        else:
+            z = z + self.triangular(z, mask=pair_mask)
         z = z + self.transition_z(z)
 
         # Compute sequence stack
         with torch.autocast("cuda", enabled=False):
             s_normed = self.pre_norm_s(s.float())
             s = s.float() + self.attention(
-                s=s_normed, z=z.float(), mask=mask.float(), k_in=s_normed
+                s=s_normed,
+                z=z,
+                mask=mask.float(),
+                k_in=s_normed,
+                use_kernels=use_kernels,
             )
             s = s + self.transition_s(s)
             s = self.s_post_norm(s)
@@ -203,8 +212,11 @@ class MiniformerNoSeqLayer(nn.Module):
         use_kernels: bool = False,
     ) -> Tensor:
         # Compute pairwise stack
-        dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
-        z = z + dropout * self.triangular(z, mask=pair_mask)
+        if self.training:
+            dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
+            z = z + dropout * self.triangular(z, mask=pair_mask)
+        else:
+            z = z + self.triangular(z, mask=pair_mask)
         z = z + self.transition_z(z)
 
         # Post-LN

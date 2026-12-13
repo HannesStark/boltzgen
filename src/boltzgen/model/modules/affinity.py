@@ -18,8 +18,13 @@ class GaussianSmearing(torch.nn.Module):
     ) -> None:
         super().__init__()
         offset = torch.linspace(start, stop, num_gaussians)
+        step = (
+            torch.linspace(start, stop, num_gaussians, device="cpu")
+            if offset.is_meta
+            else offset
+        )
         self.num_gaussians = num_gaussians
-        self.coeff = -0.5 / (offset[1] - offset[0]).item() ** 2
+        self.coeff = -0.5 / (step[1] - step[0]).item() ** 2
         self.register_buffer("offset", offset)
 
     def forward(self, dist):

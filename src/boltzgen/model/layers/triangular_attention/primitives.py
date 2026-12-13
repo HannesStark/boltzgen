@@ -26,6 +26,8 @@ from boltzgen.model.layers.triangular_attention.utils import (
 import torch.nn as nn
 from scipy.stats import truncnorm
 
+from boltzgen.model.layers import initialize as _boltz_init
+
 
 def _prod(nums):
     out = 1
@@ -50,12 +52,16 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
 
 
 def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
+    skipped = _boltz_init._active_skip_list()
+    if skipped is not None:
+        skipped.append((weights, scale, fan))
+        return
     shape = weights.shape
     f = _calculate_fan(shape, fan)
     scale = scale / max(1, f)
     a = -2
     b = 2
-    std = math.sqrt(scale) / truncnorm.std(a=a, b=b, loc=0, scale=1)
+    std = math.sqrt(scale) / _boltz_init._TRUNCNORM_STD_2
     size = _prod(shape)
     samples = truncnorm.rvs(a=a, b=b, loc=0, scale=std, size=size)
     samples = np.reshape(samples, shape)
@@ -264,7 +270,17 @@ def _attention(
 
 @torch.compiler.disable
 def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
+    from boltzgen.model.kernels.triattn import (
+        flash_triangle_attention,
+        flash_triattn_supported,
+    )
+
+    if flash_triattn_supported(q, k, v, tri_bias):
+        return flash_triangle_attention(
+            q, k, v, tri_bias, mask=mask, scale=scale
+        )
     from cuequivariance_torch.primitives.triangle import triangle_attention
+
     return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
 
 

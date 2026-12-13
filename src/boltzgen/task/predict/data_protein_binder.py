@@ -405,6 +405,7 @@ class PredictionDataset(torch.utils.data.Dataset):
                 override_method="X-RAY DIFFRACTION",
                 disulfide_prob=self.disulfide_prob,
                 disulfide_on=self.disulfide_on,
+                compute_disto_target=False,
             )
 
         except Exception as e:  # noqa: BLE001

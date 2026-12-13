@@ -1,4 +1,5 @@
 import json
+import os
 from importlib.resources import files
 from boltzgen.utils.quiet import quiet_startup
 
@@ -417,33 +418,65 @@ class Filter(Task):
                     "Missing ESMFold2 scores; run esmfold2_scoring and analysis before filtering"
                 )
             score_metrics = set()
-            for _, row in df.iterrows():
-                score_dir = self.design_dir / SCORE_DIR
-                request = json.loads(
-                    (score_dir / f"{row['id']}.input.json").read_text()
-                )
+            score_dir = self.design_dir / SCORE_DIR
+            expected_mode = "redesign" if self.esmfold2_redesign else "binder"
+
+            def _verify_esm_row(row_data):
+                row_id, file_name, input_hash, score_val, score_metric = row_data
+                request = json.loads((score_dir / f"{row_id}.input.json").read_text())
                 result = load_result(
-                    score_dir / f"{row['id']}.json", fingerprint(request)
+                    score_dir / f"{row_id}.json", fingerprint(request)
                 )
-                expected_mode = "redesign" if self.esmfold2_redesign else "binder"
-                if any(value.get("scoring_mode", "binder") != expected_mode for value in (request, result)):
-                    raise ValueError("ESMFold2 scoring mode does not match this filtering protocol")
+                if any(
+                    value.get("scoring_mode", "binder") != expected_mode
+                    for value in (request, result)
+                ):
+                    raise ValueError(
+                        "ESMFold2 scoring mode does not match this filtering protocol"
+                    )
                 if self.esmfold2_redesign:
-                    if row.get("esmfold2_score_metric") != result["score_metric"]:
-                        raise ValueError("Aggregated ESMFold2 metric is stale; rerun analysis")
-                    score_metrics.add(result["score_metric"])
-                if row["esmfold2_input_hash"] != result["input_hash"] or not np.isclose(
-                    row[self.esmfold2_score_key], result["metrics"][self.esmfold2_score_key], rtol=0, atol=1e-12
+                    if score_metric != result["score_metric"]:
+                        raise ValueError(
+                            "Aggregated ESMFold2 metric is stale; rerun analysis"
+                        )
+                if input_hash != result["input_hash"] or not np.isclose(
+                    score_val,
+                    result["metrics"][self.esmfold2_score_key],
+                    rtol=0,
+                    atol=1e-12,
                 ):
                     raise ValueError(
                         "Aggregated ESMFold2 scores are stale; rerun analysis"
                     )
                 if request["design_sha256"] != file_sha256(
-                    self.design_dir / row["file_name"]
+                    self.design_dir / file_name
                 ):
                     raise ValueError(
                         "Design changed after ESMFold2 scoring; rerun esmfold2_scoring and analysis"
                     )
+                return result["score_metric"] if self.esmfold2_redesign else None
+
+            row_items = [
+                (
+                    row["id"],
+                    row["file_name"],
+                    row["esmfold2_input_hash"],
+                    row[self.esmfold2_score_key],
+                    row.get("esmfold2_score_metric"),
+                )
+                for _, row in df.iterrows()
+            ]
+            if len(row_items) >= 8:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(
+                    max_workers=min(8, os.cpu_count() or 4)
+                ) as pool:
+                    verified_metrics = list(pool.map(_verify_esm_row, row_items))
+            else:
+                verified_metrics = [_verify_esm_row(item) for item in row_items]
+            if self.esmfold2_redesign:
+                score_metrics.update(m for m in verified_metrics if m is not None)
 
             if len(score_metrics) > 1:
                 raise ValueError("Rank monomer pTM and multichain ipSAE redesigns in separate campaigns")
@@ -1504,6 +1537,7 @@ class Filter(Task):
             alpha=0.4,
             s=14,
             zorder=1,
+            rasterized=len(df) > 200,
         )
 
         ax.scatter(

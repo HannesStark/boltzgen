@@ -963,6 +963,7 @@ def process_atom_features(
     atom37: bool = False,
     design: bool = False,
     inverse_fold: bool = False,
+    compute_disto_target: bool = True,
 ) -> Dict[str, Tensor]:
     """Get the atom features.
 
@@ -1018,6 +1019,8 @@ def process_atom_features(
 
     chain_res_ids = {}
     res_index_to_conf_id = {}
+    mol_atom_ref_cache: Dict[int, Dict[str, Any]] = {}
+    mol_conf_ids_cache: Dict[int, list[int]] = {}
 
     for token_id, token in enumerate(data.tokens):
         original_atom_idx = token["atom_idx"]
@@ -1036,12 +1039,20 @@ def process_atom_features(
 
         # Get the molecule and conformer
         mol = molecules[token["res_name"]]
-        atom_name_to_ref = {}
-        atom_name_to_ref = {a.GetProp("name"): a for a in mol.GetAtoms()}
+        mol_key = id(mol)
+        atom_name_to_ref = mol_atom_ref_cache.get(mol_key)
+        if atom_name_to_ref is None:
+            atom_name_to_ref = {
+                a.GetProp("name"): a for a in mol.GetAtoms() if a.HasProp("name")
+            }
+            mol_atom_ref_cache[mol_key] = atom_name_to_ref
         # Sample a random conformer
 
         if (chain_idx, res_id) not in res_index_to_conf_id:
-            conf_ids = [int(conf.GetId()) for conf in mol.GetConformers()]
+            conf_ids = mol_conf_ids_cache.get(mol_key)
+            if conf_ids is None:
+                conf_ids = [int(conf.GetId()) for conf in mol.GetConformers()]
+                mol_conf_ids_cache[mol_key] = conf_ids
             conf_id = int(random.choice(conf_ids))
             res_index_to_conf_id[(chain_idx, res_id)] = conf_id
 
@@ -1375,8 +1386,8 @@ def process_atom_features(
     # Compute ensemble distogram
     L = len(data.tokens)
 
-    # Create distogram
-    if not inverse_fold:
+    # Create distogram (only needed during training loss / symmetry dist)
+    if compute_disto_target and not inverse_fold:
         disto_target = torch.zeros(L, L, 1, num_bins)
         t_center = torch.Tensor(disto_coords)
         t_dists = torch.cdist(t_center, t_center)
@@ -1510,7 +1521,7 @@ def process_atom_features(
             token_to_rep_atom = pad_dim(token_to_rep_atom, 0, pad_len)
             r_set_to_rep_atom = pad_dim(r_set_to_rep_atom, 0, pad_len)
             token_to_bb4_atoms = pad_dim(token_to_bb4_atoms, 0, pad_len)
-            if not inverse_fold:
+            if disto_target is not None:
                 disto_target = pad_dim(pad_dim(disto_target, 0, pad_len), 1, pad_len)
             disto_coords = pad_dim(disto_coords, 1, pad_len)
             new_to_old_atomidx = pad_dim(new_to_old_atomidx, 0, pad_len)
@@ -1533,7 +1544,6 @@ def process_atom_features(
         "new_to_old_atomidx": new_to_old_atomidx,
         "token_to_rep_atom": token_to_rep_atom,
         "r_set_to_rep_atom": r_set_to_rep_atom,
-        "disto_target": disto_target,
         "disto_coords": disto_coords,
         "bfactor": bfactor,
         "plddt": plddt,
@@ -1543,6 +1553,8 @@ def process_atom_features(
         "token_to_bb4_atoms": token_to_bb4_atoms,
         "extra_mols": extra_mols,
     }
+    if disto_target is not None:
+        atom_features["disto_target"] = disto_target
 
     if compute_frames:
         atom_features["frames_idx"] = frames
@@ -2029,6 +2041,7 @@ class Featurizer:
         override_method: Optional[str] = None,
         compute_frames: bool = True,
         inverse_fold: bool = False,
+        compute_disto_target: bool = True,
     ) -> Dict[str, Tensor]:
         """Compute features.
 
@@ -2129,6 +2142,7 @@ class Featurizer:
             atom37=atom37,
             design=design,
             inverse_fold=inverse_fold,
+            compute_disto_target=compute_disto_target,
         )
 
         msa_features = process_msa_features(

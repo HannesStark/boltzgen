@@ -1,9 +1,39 @@
 """Utility functions for initializing weights and biases."""
 
+from contextlib import contextmanager
 import math
+import threading
 import numpy as np
 import torch
 from scipy.stats import truncnorm
+
+_SKIP_STATE = threading.local()
+_TRUNCNORM_STD_2 = float(truncnorm.std(a=-2, b=2, loc=0, scale=1))
+
+
+def _active_skip_list():
+    stack = getattr(_SKIP_STATE, "stack", None)
+    return stack[-1] if stack else None
+
+
+@contextmanager
+def skip_weight_init():
+    """Defer slow truncated-normal weight initialization while loading a strict checkpoint.
+
+    Yields a list of ``(tensor, scale, fan)`` tuples that were skipped so the
+    caller can verify every skipped parameter was overwritten by the checkpoint
+    and replay initialization for any uncovered tensor.
+    """
+    stack = getattr(_SKIP_STATE, "stack", None)
+    if stack is None:
+        stack = []
+        _SKIP_STATE.stack = stack
+    skipped = []
+    stack.append(skipped)
+    try:
+        yield skipped
+    finally:
+        stack.pop()
 
 
 def _prod(nums):
@@ -29,12 +59,16 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
 
 
 def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
+    skipped = _active_skip_list()
+    if skipped is not None:
+        skipped.append((weights, scale, fan))
+        return
     shape = weights.shape
     f = _calculate_fan(shape, fan)
     scale = scale / max(1, f)
     a = -2
     b = 2
-    std = math.sqrt(scale) / truncnorm.std(a=a, b=b, loc=0, scale=1)
+    std = math.sqrt(scale) / _TRUNCNORM_STD_2
     size = _prod(shape)
     samples = truncnorm.rvs(a=a, b=b, loc=0, scale=std, size=size)
     samples = np.reshape(samples, shape)

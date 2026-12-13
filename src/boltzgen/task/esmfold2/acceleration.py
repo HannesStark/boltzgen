@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import gc
 import hashlib
 import inspect
 import logging
@@ -35,8 +36,10 @@ _SOURCE_HASHES = {
 
 
 @contextmanager
-def acceleration_context(model, options: dict):
-    """Scope all optimized state to one request, with native fallback."""
+def acceleration_context(
+    model, options: dict, *, persist_across_requests: bool = False
+):
+    """Scope optimized state to one request or a persistent worker session."""
     mode = options.get("acceleration", "off")
     validate_acceleration(mode)
     if (mode == "fused") != getattr(model, "_boltzgen_fused_backend", False):
@@ -56,9 +59,17 @@ def acceleration_context(model, options: dict):
         raise ValueError(
             "ESMFold2 acceleration request revision does not match this worker"
         )
-    # On the native backend, graph setup outweighs replay savings for larger
-    # crops. Fused kernels remain launch-bound over a wider measured range.
-    controller = AcceleratedInference(model, max_tokens=512 if mode == "fused" else 256)
+    # For the 4-loop trunk on the native backend, graph capture outweighs replay
+    # savings above 256 tokens. The 200-step diffusion denoiser amortizes
+    # capture within a single design up to 1024 tokens.
+    trunk_max_tokens = 512 if mode == "fused" else 256
+    diffusion_max_tokens = 1024
+    controller = AcceleratedInference(
+        model,
+        max_tokens=trunk_max_tokens,
+        diffusion_max_tokens=diffusion_max_tokens,
+        persist_across_requests=persist_across_requests,
+    )
     try:
         try:
             controller.configure()
@@ -72,6 +83,7 @@ def acceleration_context(model, options: dict):
             )
         else:
             execution["effective"] = "cached_with_graphs"
+        execution["_controller"] = controller
         yield execution
         execution["graph_stats"] = dict(controller.stats)
         if controller.ready and not any(
@@ -79,6 +91,7 @@ def acceleration_context(model, options: dict):
         ):
             execution["effective"] = "cached"
     finally:
+        execution.pop("_controller", None)
         controller.close()
 
 
@@ -302,10 +315,22 @@ class AcceleratedInference:
     Batched confidence and stochastic LM-dropout forwards are never captured.
     """
 
-    def __init__(self, model, *, graphs: bool = True, max_tokens: int = 512):
+    def __init__(
+        self,
+        model,
+        *,
+        graphs: bool = True,
+        max_tokens: int = 512,
+        diffusion_max_tokens: int | None = None,
+        persist_across_requests: bool = False,
+    ):
         self.model = model
         self.graphs_enabled = graphs
         self.max_tokens = max_tokens
+        self.diffusion_max_tokens = (
+            diffusion_max_tokens if diffusion_max_tokens is not None else max_tokens
+        )
+        self.persist_across_requests = persist_across_requests
         self.masks = MaskCache()
         self.graphs: dict[str, _Graph] = {}
         self.disabled: set[str] = set()
@@ -356,21 +381,76 @@ class AcceleratedInference:
                 raise ValueError("Unsupported ESMFold2 attention method override or wrapper")
 
         def sample_wrapper(*args, **kwargs):
-            # Recycling has finished. Its graph pool is no longer needed, and
-            # releasing it makes room for the larger diffusion activations.
-            self.graphs.clear()
-            self.masks.clear()
-            try:
-                return sample_without_scalar_sync(
-                    self.model.structure_head, *args, **kwargs
-                )
-            finally:
-                # Every diffusion output is cloned; confidence needs no graph
-                # storage. Free that storage before the five-sample head runs.
+            # In single-request mode, release trunk graph memory before
+            # diffusion. In persistent worker mode, retain the trunk graph
+            # across designs unless VRAM is low, clearing only per-request
+            # diffusion graphs and atom masks.
+            if not self.persist_across_requests:
                 self.graphs.clear()
+            else:
+                self.graphs.pop("diffusion", None)
+            self.masks.clear()
+            can_retry = self.persist_across_requests and "trunk" in self.graphs
+            cpu_rng = torch.get_rng_state() if can_retry else None
+            has_cuda = torch.cuda.is_available()
+            cuda_rng = (
+                torch.cuda.get_rng_state_all() if (can_retry and has_cuda) else None
+            )
+            oom_retry = False
+            try:
+                try:
+                    return sample_without_scalar_sync(
+                        self.model.structure_head, *args, **kwargs
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    if not can_retry:
+                        raise
+                    oom_retry = True
+                if oom_retry:
+                    # Retry outside the except block so failed frame locals are released.
+                    self.graphs.clear()
+                    self.masks.clear()
+                    gc.collect()
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    torch.set_rng_state(cpu_rng)
+                    if cuda_rng is not None:
+                        torch.cuda.set_rng_state_all(cuda_rng)
+                    return sample_without_scalar_sync(
+                        self.model.structure_head, *args, **kwargs
+                    )
+            finally:
+                # Every diffusion output is cloned; confidence needs no
+                # diffusion graph storage. Free it before confidence runs.
+                if not self.persist_across_requests:
+                    self.graphs.clear()
+                else:
+                    self.graphs.pop("diffusion", None)
                 self.masks.clear()
 
         self._patch(self.model.structure_head, "sample", sample_wrapper)
+        confidence_head = getattr(self.model, "confidence_head", None)
+        if self.persist_across_requests and confidence_head is not None:
+            conf_forward = confidence_head.forward
+
+            def confidence_wrapper(*args, **kwargs):
+                can_retry = "trunk" in self.graphs
+                oom_retry = False
+                try:
+                    return conf_forward(*args, **kwargs)
+                except torch.cuda.OutOfMemoryError:
+                    if not can_retry:
+                        raise
+                    oom_retry = True
+                if oom_retry:
+                    self.graphs.clear()
+                    self.masks.clear()
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    return conf_forward(*args, **kwargs)
+
+            self._patch(confidence_head, "forward", confidence_wrapper)
         for module in attention_modules:
 
             def forward(x, attention_params, module=module):
@@ -417,13 +497,19 @@ class AcceleratedInference:
         tokens: int,
     ):
         first = kwargs[dynamic[0]]
+        token_limit = (
+            self.diffusion_max_tokens if name == "diffusion" else self.max_tokens
+        )
         if (
             not self.graphs_enabled
             or name in self.disabled
             or torch.is_grad_enabled()
             or not first.is_cuda
-            or tokens > self.max_tokens
+            or tokens > token_limit
         ):
+            if self.graphs.pop(name, None) is not None and first.is_cuda:
+                gc.collect()
+                torch.cuda.empty_cache()
             return forward(**kwargs)
         graph = self.graphs.get(name)
         if graph is not None and not graph.matches(kwargs):

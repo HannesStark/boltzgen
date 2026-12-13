@@ -182,7 +182,13 @@ class InputEmbedder(nn.Module):
             self.ss_specification_init = nn.Embedding(len(const.ss_types), token_s)
             self.ss_specification_init.weight.data.fill_(0)
 
-    def forward(self, feats: Dict[str, Tensor], affinity: bool = False) -> Tensor:
+    def forward(
+        self,
+        feats: Dict[str, Tensor],
+        affinity: bool = False,
+        *,
+        use_kernels: bool = False,
+    ) -> Tensor:
         """Perform the forward pass.
 
         Parameters
@@ -206,7 +212,7 @@ class InputEmbedder(nn.Module):
             deletion_mean = feats["deletion_mean"].unsqueeze(-1)
 
         # Compute input embedding
-        q, c, p, to_keys = self.atom_encoder(feats)
+        q, c, p, to_keys = self.atom_encoder(feats, use_kernels=use_kernels)
         atom_enc_bias = self.atom_enc_proj_z(p)
         a, _, _, _ = self.atom_attention_encoder(
             feats=feats,
@@ -285,6 +291,7 @@ class TemplateModule(nn.Module):
             bias=False,
         )
         self.u_proj = nn.Linear(template_dim, token_z, bias=False)
+        self._boundaries_cache: dict[torch.device, Tensor] = {}
 
 
         if miniformer_blocks:
@@ -306,31 +313,28 @@ class TemplateModule(nn.Module):
                 activation_checkpointing=activation_checkpointing,
             )
 
-    def forward(
+    def invalidate_cache(self) -> None:
+        self._boundaries_cache.clear()
+
+    def _get_boundaries(self, device: torch.device) -> Tensor:
+        b = self._boundaries_cache.get(device)
+        if b is None:
+            b = torch.linspace(
+                self.min_dist, self.max_dist, self.num_bins - 1, device=device
+            )
+            self._boundaries_cache[device] = b
+        return b
+
+    def precompute_template_features(
         self,
-        z: Tensor,
         feats: Dict[str, Tensor],
         pair_mask: Tensor,
-        use_kernels: bool = False,
-    ) -> Tensor:
-        """Perform the forward pass.
+    ) -> dict:
+        """Compute recycle-invariant template features once before the recycle loop."""
+        template_mask = feats["template_mask"].any(dim=2).float()
+        if not self.training and not bool(template_mask.any().item()):
+            return {"empty": True}
 
-        Parameters
-        ----------
-        z : Tensor
-            The pairwise embeddings
-        feats : Dict[str, Tensor]
-            Input features
-        pair_mask : Tensor
-            The pair mask
-
-        Returns
-        -------
-        Tensor
-            The updated pairwise embeddings.
-
-        """
-        # Load relevant features
         res_type = feats["template_restype"]
         frame_rot = feats["template_frame_rot"]
         frame_t = feats["template_frame_t"]
@@ -339,33 +343,21 @@ class TemplateModule(nn.Module):
         ca_coords = feats["template_ca"]
         cb_mask = feats["template_mask_cb"]
         visibility_ids = feats["visibility_ids"]
-        template_mask = feats["template_mask"].any(dim=2).float()
-        num_templates = template_mask.sum(dim=1)
-        num_templates = num_templates.clamp(min=1)
+        num_templates = template_mask.sum(dim=1).clamp(min=1)
 
-        # Compute pairwise masks
-        b_cb_mask = cb_mask[:, :, :, None] * cb_mask[:, :, None, :]
-        b_frame_mask = frame_mask[:, :, :, None] * frame_mask[:, :, None, :]
-
-        b_cb_mask = b_cb_mask[..., None]
-        b_frame_mask = b_frame_mask[..., None]
-
-        # Compute visibility mask, template features only attend within the same visibility
+        b_cb_mask = (cb_mask[:, :, :, None] * cb_mask[:, :, None, :])[..., None]
+        b_frame_mask = (frame_mask[:, :, :, None] * frame_mask[:, :, None, :])[..., None]
         B, T = res_type.shape[:2]  # noqa: N806
         tmlp_pair_mask = (
             visibility_ids[:, :, :, None] == visibility_ids[:, :, None, :]
         ).float()
 
-        # Compute template features
         with torch.autocast(device_type="cuda", enabled=False):
-            # Compute distogram
             cb_dists = torch.cdist(cb_coords, cb_coords)
-            boundaries = torch.linspace(self.min_dist, self.max_dist, self.num_bins - 1)
-            boundaries = boundaries.to(cb_dists.device)
+            boundaries = self._get_boundaries(cb_dists.device)
             distogram = (cb_dists[..., None] > boundaries).sum(dim=-1).long()
             distogram = one_hot(distogram, num_classes=self.num_bins)
 
-            # Compute unit vector in each frame
             frame_rot = frame_rot.unsqueeze(2).transpose(-1, -2)
             frame_t = frame_t.unsqueeze(2).unsqueeze(-1)
             ca_coords = ca_coords.unsqueeze(3).unsqueeze(-1)
@@ -374,32 +366,56 @@ class TemplateModule(nn.Module):
             unit_vector = torch.where(norm > 0, vector / norm, torch.zeros_like(vector))
             unit_vector = unit_vector.squeeze(-1)
 
-            # Concatenate input features
-            a_tij = [distogram, b_cb_mask, unit_vector, b_frame_mask]
-            a_tij = torch.cat(a_tij, dim=-1)
+            a_tij = torch.cat([distogram, b_cb_mask, unit_vector, b_frame_mask], dim=-1)
             a_tij = a_tij * tmlp_pair_mask.unsqueeze(-1)
 
-            res_type_i = res_type[:, :, :, None]
-            res_type_j = res_type[:, :, None, :]
-            res_type_i = res_type_i.expand(-1, -1, -1, res_type.size(2), -1)
-            res_type_j = res_type_j.expand(-1, -1, res_type.size(2), -1, -1)
+            res_type_i = res_type[:, :, :, None].expand(-1, -1, -1, res_type.size(2), -1)
+            res_type_j = res_type[:, :, None, :].expand(-1, -1, res_type.size(2), -1, -1)
             a_tij = torch.cat([a_tij, res_type_i, res_type_j], dim=-1)
             a_tij = self.a_proj(a_tij)
 
-        # Expand mask
-        pair_mask = pair_mask[:, None].expand(-1, T, -1, -1)
-        pair_mask = pair_mask.reshape(B * T, *pair_mask.shape[2:])
+        pair_mask_exp = pair_mask[:, None].expand(-1, T, -1, -1)
+        pair_mask_exp = pair_mask_exp.reshape(B * T, *pair_mask_exp.shape[2:])
+        return {
+            "empty": False,
+            "B": B,
+            "T": T,
+            "a_tij": a_tij,
+            "pair_mask": pair_mask_exp,
+            "template_mask": template_mask[:, :, None, None, None],
+            "num_templates": num_templates[:, None, None, None],
+        }
+
+    def forward(
+        self,
+        z: Tensor,
+        feats: Dict[str, Tensor],
+        pair_mask: Tensor,
+        use_kernels: bool = False,
+        precomputed: dict | None = None,
+    ) -> Tensor:
+        """Perform the forward pass."""
+        if precomputed is None:
+            precomputed = self.precompute_template_features(feats, pair_mask)
+        if precomputed["empty"]:
+            # u_proj has bias=False and template_mask is all zero -> exact 0 update.
+            return torch.zeros_like(z)
+
+        B = precomputed["B"]
+        T = precomputed["T"]
+        a_tij = precomputed["a_tij"]
+        pair_mask_exp = precomputed["pair_mask"]
+        template_mask = precomputed["template_mask"]
+        num_templates = precomputed["num_templates"]
 
         # Compute input projections
         v = self.z_proj(self.z_norm(z[:, None])) + a_tij
         v = v.view(B * T, *v.shape[2:])
-        v = v + self.pairformer(v, pair_mask, use_kernels=use_kernels)
+        v = v + self.pairformer(v, pair_mask_exp, use_kernels=use_kernels)
         v = self.v_norm(v)
         v = v.view(B, T, *v.shape[1:])
 
         # Aggregate templates
-        template_mask = template_mask[:, :, None, None, None]
-        num_templates = num_templates[:, None, None, None]
         u = (v * template_mask).sum(dim=1) / num_templates.to(v)
 
         # Compute output projection
@@ -450,6 +466,7 @@ class TokenDistanceModule(nn.Module):
             bias=False,
         )
         self.u_proj = nn.Linear(token_distance_dim, token_z, bias=False)
+        self._boundaries_cache: dict[torch.device, Tensor] = {}
 
         if miniformer_blocks:
             self.pairformer = MiniformerNoSeqModule(
@@ -477,6 +494,44 @@ class TokenDistanceModule(nn.Module):
                 out_dim=token_z,
             )
 
+    def invalidate_cache(self) -> None:
+        self._boundaries_cache.clear()
+
+    def _get_boundaries(self, device: torch.device) -> Tensor:
+        b = self._boundaries_cache.get(device)
+        if b is None:
+            b = torch.linspace(
+                self.min_dist, self.max_dist, self.num_bins - 1, device=device
+            )
+            self._boundaries_cache[device] = b
+        return b
+
+    def precompute_distance_features(
+        self,
+        feats: Dict[str, Tensor],
+        relative_position_encoding: Tensor,
+    ) -> Tensor:
+        """Compute recycle-invariant token distance projection ``a_ij`` once."""
+        token_distance_mask = feats["token_distance_mask"]
+        token_coords = feats["center_coords"]
+        with torch.autocast(device_type="cuda", enabled=False):
+            dists = torch.cdist(token_coords, token_coords)
+            boundaries = self._get_boundaries(dists.device)
+            distogram = (dists[..., None] > boundaries).sum(dim=-1).long()
+            distogram = one_hot(distogram, num_classes=self.num_bins)
+
+            if self.use_token_distance_feats:
+                dist_features = self.token_distance_encoder(
+                    relative_position_encoding, feats
+                )
+                a_ij = torch.cat([distogram, dist_features], dim=-1)
+            else:
+                a_ij = distogram
+
+            a_ij = a_ij * token_distance_mask.unsqueeze(-1)
+            a_ij = self.a_proj(a_ij)
+        return a_ij
+
     def forward(
         self,
         z: Tensor,
@@ -484,49 +539,13 @@ class TokenDistanceModule(nn.Module):
         pair_mask: Tensor,
         relative_position_encoding,
         use_kernels: bool = False,
+        precomputed_a_ij: Tensor | None = None,
     ) -> Tensor:
-        """Perform the forward pass.
-
-        Parameters
-        ----------
-        z : Tensor
-            The pairwise embeddings
-        feats : Dict[str, Tensor]
-            Input features
-        pair_mask : Tensor
-            The pair mask
-
-        Returns
-        -------
-        Tensor
-            The updated pairwise embeddings.
-
-        """
-        # Load relevant features
-        token_distance_mask = feats["token_distance_mask"]
-        token_coords = feats["center_coords"]
-
-        # Compute template features
-        with torch.autocast(device_type="cuda", enabled=False):
-            # Compute distogram
-            dists = torch.cdist(token_coords, token_coords)
-            boundaries = torch.linspace(self.min_dist, self.max_dist, self.num_bins - 1)
-            boundaries = boundaries.to(dists.device)
-            distogram = (dists[..., None] > boundaries).sum(dim=-1).long()
-            distogram = one_hot(distogram, num_classes=self.num_bins)
-
-            # Distance features
-            if self.use_token_distance_feats:
-                dist_features = self.token_distance_encoder(
-                    relative_position_encoding, feats
-                )
-                a_ij = [distogram, dist_features]
-                a_ij = torch.cat(a_ij, dim=-1)
-            else:
-                a_ij = distogram
-
-            a_ij = a_ij * token_distance_mask.unsqueeze(-1)
-            a_ij = self.a_proj(a_ij)
+        """Perform the forward pass."""
+        if precomputed_a_ij is None:
+            a_ij = self.precompute_distance_features(feats, relative_position_encoding)
+        else:
+            a_ij = precomputed_a_ij
 
         (B,) = a_ij.shape[:1]  # noqa: N806
         v = self.z_proj(self.z_norm(z)) + a_ij
@@ -592,36 +611,50 @@ class MSAModule(nn.Module):
                 )
             )
 
+    def precompute_msa_features(
+        self,
+        emb: Tensor,
+        feats: Dict[str, Tensor],
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """Compute recycle-invariant MSA input projections once before recycles."""
+        msa = torch.nn.functional.one_hot(feats["msa"], num_classes=const.num_tokens)
+        has_deletion = feats["has_deletion"].unsqueeze(-1)
+        deletion_value = feats["deletion_value"].unsqueeze(-1)
+        msa_mask = feats["msa_mask"]
+        token_mask = feats["token_pad_mask"].float()
+        token_mask = token_mask[:, :, None] * token_mask[:, None, :]
+
+        if self.use_paired_feature:
+            is_paired = feats["msa_paired"].unsqueeze(-1)
+            m = torch.cat([msa, has_deletion, deletion_value, is_paired], dim=-1)
+        else:
+            m = torch.cat([msa, has_deletion, deletion_value], dim=-1)
+
+        m = self.msa_proj(m) + self.s_proj(emb).unsqueeze(1)
+        return m, token_mask, msa_mask
+
     def forward(
         self,
         z: Tensor,
         emb: Tensor,
         feats: Dict[str, Tensor],
         use_kernels: bool = False,
+        precomputed: Tuple[Tensor, Tensor, Tensor] | None = None,
     ) -> Tensor:
-        """Perform the forward pass.
+        """Perform the forward pass."""
+        if precomputed is None:
+            m, token_mask, msa_mask = self.precompute_msa_features(emb, feats)
+        else:
+            m, token_mask, msa_mask = precomputed
 
-        Parameters
-        ----------
-        z : Tensor
-            The pairwise embeddings
-        emb : Tensor
-            The input embeddings
-        feats : Dict[str, Tensor]
-            Input features
-
-        Returns
-        -------
-        Tensor
-            The output pairwise embeddings.
-
-        """
-        # Set chunk sizes
+        # Set chunk sizes (keep bounded memory for N > 512 on OPM & Transition).
+        n_tok = int(z.shape[1])
+        s_depth = int(m.shape[1])
         if not self.training:
-            if z.shape[1] > const.chunk_size_threshold:
-                chunk_heads_pwa = True
+            if n_tok > const.chunk_size_threshold:
+                chunk_heads_pwa = (s_depth * n_tok * n_tok) > (1 << 24)
                 chunk_size_transition_z = 64
-                chunk_size_transition_msa = 32
+                chunk_size_transition_msa = 32 if (s_depth * n_tok) > 65536 else None
                 chunk_size_outer_product = 4
                 chunk_size_tri_attn = 128
             else:
@@ -636,26 +669,6 @@ class MSAModule(nn.Module):
             chunk_size_transition_msa = None
             chunk_size_outer_product = None
             chunk_size_tri_attn = None
-
-        # Load relevant features
-        msa = feats["msa"]
-        msa = torch.nn.functional.one_hot(msa, num_classes=const.num_tokens)
-        has_deletion = feats["has_deletion"].unsqueeze(-1)
-        deletion_value = feats["deletion_value"].unsqueeze(-1)
-        is_paired = feats["msa_paired"].unsqueeze(-1)
-        msa_mask = feats["msa_mask"]
-        token_mask = feats["token_pad_mask"].float()
-        token_mask = token_mask[:, :, None] * token_mask[:, None, :]
-
-        # Compute MSA embeddings
-        if self.use_paired_feature:
-            m = torch.cat([msa, has_deletion, deletion_value, is_paired], dim=-1)
-        else:
-            m = torch.cat([msa, has_deletion, deletion_value], dim=-1)
-
-        # Compute input projections
-        m = self.msa_proj(m)
-        m = m + self.s_proj(emb).unsqueeze(1)
 
         # Perform MSA blocks
         for i in range(self.msa_blocks):
@@ -770,10 +783,13 @@ class MSALayer(nn.Module):
 
         """
         # Communication to MSA stack
-        msa_dropout = get_dropout_mask(self.msa_dropout, m, self.training)
-        m = m + msa_dropout * self.pair_weighted_averaging(
-            m, z, token_mask, chunk_heads_pwa
-        )
+        if self.training:
+            msa_dropout = get_dropout_mask(self.msa_dropout, m, self.training)
+            m = m + msa_dropout * self.pair_weighted_averaging(
+                m, z, token_mask, chunk_heads_pwa
+            )
+        else:
+            m = m + self.pair_weighted_averaging(m, z, token_mask, chunk_heads_pwa)
         m = m + self.msa_transition(m, chunk_size_transition_msa)
 
         z = z + self.outer_product_mean(m, msa_mask, chunk_size_outer_product)

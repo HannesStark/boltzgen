@@ -1,3 +1,4 @@
+import functools
 import json
 import warnings
 from dataclasses import asdict, dataclass
@@ -223,6 +224,7 @@ def convert_atom_name(name: str) -> Tuple[int, int, int, int]:
     return tuple(name)
 
 
+@functools.lru_cache(maxsize=4096)
 def elem_from_name(atom_name, res_name):
     atom_key = re.sub(r"\d", "", atom_name)
     if atom_key in const.ambiguous_atoms:
@@ -1418,177 +1420,177 @@ class Structure(NumpySerializable):
         token_to_res_old = token_to_res_old[not_padding_selector]
 
         # remove atom padding if there is any
-        ref_element = ref_element[atom_pad_mask.bool()]
-        ref_charge = ref_charge[atom_pad_mask.bool()]
-        ref_atom_name_chars = ref_atom_name_chars[atom_pad_mask.bool()]
-        coords = coords[atom_pad_mask.bool()]
-        atom_to_token = atom_to_token[atom_pad_mask.bool()]
-        atom_resolved_mask = atom_resolved_mask[atom_pad_mask.bool()]
+        atom_pad = atom_pad_mask.bool()
+        ref_element = ref_element[atom_pad]
+        ref_charge = ref_charge[atom_pad]
+        ref_atom_name_chars = ref_atom_name_chars[atom_pad]
+        coords = coords[atom_pad]
+        atom_to_token = atom_to_token[atom_pad]
+        atom_resolved_mask = atom_resolved_mask[atom_pad]
 
-        # create residue identifiers
-        res_identifiers = []
-        for asym, res_idx in zip(asym_id, residue_index):
-            res_identifiers.append(f"asym{asym}_res_idx{res_idx}")
-        res_identifiers = np.array(res_identifiers)
+        # Move to CPU/NumPy once to avoid O(R^2) and per-atom tensor overhead.
+        asym_np = asym_id.detach().cpu().numpy()
+        res_idx_np = residue_index.detach().cpu().numpy()
+        mol_type_np = mol_type.detach().cpu().numpy()
+        res_type_np = res_type.detach().cpu().numpy()
+        entity_id_np = entity_id.detach().cpu().numpy()
+        sym_id_np = sym_id.detach().cpu().numpy()
+        design_mask_np = design_mask.detach().cpu().numpy().astype(bool)
+        is_standard_np = is_standard.detach().cpu().numpy()
+        ccd_list = ccd.detach().cpu().tolist()
+        atom_to_token_np = atom_to_token.detach().cpu().numpy()
+        atom_resolved_np = atom_resolved_mask.detach().cpu().numpy()
+        coords_np = coords.detach().cpu().numpy()
+        atom_name_chars_list = ref_atom_name_chars.detach().cpu().tolist()
+        token_to_res_old_np = token_to_res_old.detach().cpu().numpy()
+        new_to_old_atomidx_np = new_to_old_atomidx.detach().cpu().numpy()
 
-        # find unique chains to start counting how many res they have
-        res_per_chain = {cid: 0 for cid in np.unique(asym_id)}
+        # Group tokens by (asym_id, residue_index) in first-seen order: O(R)
+        n_tokens_valid = len(asym_np)
+        res_groups: dict[tuple[int, int], list[int]] = {}
+        for tok_idx, (a, r) in enumerate(zip(asym_np.tolist(), res_idx_np.tolist())):
+            res_groups.setdefault((a, r), []).append(tok_idx)
 
-        # create atom and residue data
+        # Count atoms and presence per token in O(A)
+        bin_len = (
+            max(n_tokens_valid, int(atom_to_token_np.max()) + 1)
+            if atom_to_token_np.size
+            else n_tokens_valid
+        )
+        tok_atom_counts = np.bincount(atom_to_token_np, minlength=bin_len)
+        tok_has_resolved = np.zeros(bin_len, dtype=bool)
+        resolved_atom_tokens = atom_to_token_np[atom_resolved_np.astype(bool)]
+        if resolved_atom_tokens.size:
+            tok_has_resolved[resolved_atom_tokens] = True
+
+        # Create residue data in O(R)
         atom_idx = 0
-        atom_data = []
-        designed_atoms = []
-        designed_residues = []
+        designed_atoms: list[int] = []
+        designed_residues: list[int] = []
         res_data = []
-        coords_data = []
-        token_to_restable = []
-        atom_to_res = []
+        token_to_restable = np.empty(n_tokens_valid, dtype=np.int64)
         res_table_idx = 0
-        processed_res_identifiers = []
         res_chain_id = []
-        res_chain_idx = 0
-        res_chain_indices = []
         res_mol_type = []
-        res_entity_id = []
         res_sym_id = []
-        chain_ids = []
+        chain_ids: list[int] = []
 
-        for res_identifier in res_identifiers:
-            # dont process the same residue twice. Make sure that it is still in the same order as in the tokens
-            if res_identifier in processed_res_identifiers:
-                continue
-            processed_res_identifiers.append(res_identifier)
+        for token_selector in res_groups.values():
+            for tok_idx in token_selector:
+                token_to_restable[tok_idx] = res_table_idx
 
-            # get tokens of residue. One token if a canonical residue, otherwise all atomized tokens.
-            token_selector = np.where(res_identifier == res_identifiers)[0]
-            num_tokens_in_res = len(token_selector)
-            token_to_restable.extend([res_table_idx] * num_tokens_in_res)
+            atom_num = sum(int(tok_atom_counts[t]) for t in token_selector)
+            first_tok = token_selector[0]
+            first_mol_type = int(mol_type_np[first_tok])
+            first_res_type = int(res_type_np[first_tok])
 
-            # get atom mask for all atoms in the residue
-            atom_mask = torch.zeros_like(atom_to_token)
-            for token_selector_elem in token_selector:
-                if res_atoms_only and is_standard[token_selector_elem]:
-                    # only take as many atoms as there are in the standard residue
-                    token_letters = const.tokens[res_type[token_selector_elem]]
-                    token_num_atoms = len(const.ref_atoms[token_letters])
-                    part_atom_mask = atom_to_token == token_selector_elem
-                    start = torch.arange(len(part_atom_mask))[part_atom_mask][0]
-                    part_atom_mask[start + token_num_atoms :] = False
-                    atom_mask = atom_mask + part_atom_mask
-                else:
-                    atom_mask = atom_mask + (atom_to_token == token_selector_elem)
-            atom_num = atom_mask.sum()
-            atom_to_res.extend([atom_idx] * atom_num)
-
-            # add residue
-            if const.chain_types[mol_type[token_selector[0]]] == "NONPOLYMER":
+            if const.chain_types[first_mol_type] == "NONPOLYMER":
                 center_idx = disto_idx = 0
             else:
-                token_name = const.tokens[res_type[token_selector[0]]]
+                token_name = const.tokens[first_res_type]
                 center_idx = const.res_to_center_atom_id[token_name]
                 disto_idx = const.res_to_disto_atom_id[token_name]
+
+            res_is_present = any(bool(tok_has_resolved[t]) for t in token_selector)
             res_data.append(
                 (
-                    numeric_to_string(ccd[token_selector[0]]),
-                    res_type[token_selector[0]].item(),
-                    residue_index[token_selector[0]].item(),
-                    # res_per_chain[asym_id[token_selector[0]].item()],
+                    numeric_to_string(ccd_list[first_tok]),
+                    first_res_type,
+                    int(res_idx_np[first_tok]),
                     atom_idx,
-                    atom_num.item(),
+                    atom_num,
                     atom_idx + center_idx,
                     atom_idx + disto_idx,
-                    is_standard[token_selector[0]],
+                    bool(is_standard_np[first_tok]),
                     # A missing representative atom does not make the whole
                     # residue absent, including residues with atomized tokens.
-                    atom_resolved_mask[atom_mask.bool()].any().item(),
+                    res_is_present,
                 )
             )
 
-            chain_id = asym_id[token_selector[0]]
-            if res_table_idx == 0:
-                chain_ids.append(chain_id.item())
-            if res_table_idx > 0 and res_chain_id[-1] != chain_id:
-                res_chain_idx += 1
-                chain_ids.append(chain_id.item())
-            res_chain_indices.append(res_chain_idx)
+            chain_id = int(asym_np[first_tok])
+            if res_table_idx == 0 or res_chain_id[-1] != chain_id:
+                chain_ids.append(chain_id)
             res_chain_id.append(chain_id)
-            res_mol_type.append(mol_type[token_selector[0]])
-            res_entity_id.append(entity_id[token_selector[0]])
-            res_sym_id.append(sym_id[token_selector[0]])
-            if design_mask[token_selector[0]].item():
+            res_mol_type.append(first_mol_type)
+            res_sym_id.append(int(sym_id_np[first_tok]))
+            if design_mask_np[first_tok]:
                 designed_residues.append(res_table_idx)
+                designed_atoms.extend(range(atom_idx, atom_idx + atom_num))
 
-            # add atoms
-            for _ in range(atom_num):
-                atom_data.append(
-                    (
-                        numeric_to_string(ref_atom_name_chars[atom_idx]),
-                        (coords[atom_idx] * atom_resolved_mask[atom_idx]).numpy(),
-                        atom_resolved_mask[atom_idx],
-                        0,
-                        0,
-                    )
-                )
-                coords_data.append(
-                    ((coords[atom_idx] * atom_resolved_mask[atom_idx]).numpy(),)
-                )
-                if design_mask[token_selector[0]].item():
-                    designed_atoms.append(atom_idx)
-                atom_idx += 1
+            atom_idx += atom_num
             res_table_idx += 1
-            res_per_chain[asym_id[token_selector[0]].item()] += 1
-        token_to_restable = np.array(token_to_restable)
-        res_chain_id = np.array(res_chain_id)
-        res_chain_indices = np.array(res_chain_indices)
+
+        total_atoms_built = atom_idx
+        res_chain_id_np = np.asarray(res_chain_id, dtype=np.int64)
         res_data_array = np.array(res_data, dtype=Residue)
 
-        # create bond data
+        # Build atom and coordinate structured arrays directly in O(A)
+        masked_coords = coords_np[:total_atoms_built] * atom_resolved_np[
+            :total_atoms_built, None
+        ]
+        atoms_array = np.zeros(total_atoms_built, dtype=Atom)
+        if total_atoms_built > 0:
+            atoms_array["name"] = [
+                numeric_to_string(chars)
+                for chars in atom_name_chars_list[:total_atoms_built]
+            ]
+            atoms_array["coords"] = masked_coords
+            atoms_array["is_present"] = atom_resolved_np[:total_atoms_built]
+        coords_array = np.empty(total_atoms_built, dtype=Coords)
+        if total_atoms_built > 0:
+            coords_array["coords"] = masked_coords
+
+        # Create bond data with O(1) index maps
         bond_data = []
-        for bond in structure_bonds:
-            # check that the bond is in the crop in case we are performing cropping.
-            if (
-                bond["chain_1"].item() in chain_ids
-                and bond["chain_2"].item() in chain_ids
-                and bond["res_1"].item() in token_to_res_old
-                and bond["res_2"].item() in token_to_res_old
-                and bond["atom_1"].item() in new_to_old_atomidx
-                and bond["atom_2"].item() in new_to_old_atomidx
-            ):
-                chain_1 = np.where(np.asarray(chain_ids) == bond["chain_1"].item())[
-                    0
-                ].item()
-                chain_2 = np.where(np.asarray(chain_ids) == bond["chain_2"].item())[
-                    0
-                ].item()
+        if len(structure_bonds) > 0:
+            chain_id_to_idx: dict[int, int] = {}
+            for idx_c, cid in enumerate(chain_ids):
+                chain_id_to_idx.setdefault(cid, idx_c)
+            res_old_to_token: dict[int, int] = {}
+            for tok_i, r_old in enumerate(token_to_res_old_np.tolist()):
+                res_old_to_token.setdefault(r_old, tok_i)
+            old_to_new_atom: dict[int, int] = {}
+            for new_i, old_i in enumerate(new_to_old_atomidx_np.tolist()):
+                old_to_new_atom.setdefault(old_i, new_i)
 
-                token_1 = np.where(token_to_res_old == bond["res_1"].item())[0][0]
-                token_2 = np.where(token_to_res_old == bond["res_2"].item())[0][0]
-                res_1 = token_to_restable[token_1]
-                res_2 = token_to_restable[token_2]
-
-                atom_1 = np.where(new_to_old_atomidx == bond["atom_1"].item())[0][0]
-                atom_2 = np.where(new_to_old_atomidx == bond["atom_2"].item())[0][0]
-
-                bond_data.append(
-                    (
-                        chain_1,
-                        chain_2,
-                        res_1,
-                        res_2,
-                        atom_1,
-                        atom_2,
-                        bond["type"],
+            for bond in structure_bonds:
+                c1_raw = int(bond["chain_1"])
+                c2_raw = int(bond["chain_2"])
+                r1_raw = int(bond["res_1"])
+                r2_raw = int(bond["res_2"])
+                a1_raw = int(bond["atom_1"])
+                a2_raw = int(bond["atom_2"])
+                if (
+                    c1_raw in chain_id_to_idx
+                    and c2_raw in chain_id_to_idx
+                    and r1_raw in res_old_to_token
+                    and r2_raw in res_old_to_token
+                    and a1_raw in old_to_new_atom
+                    and a2_raw in old_to_new_atom
+                ):
+                    bond_data.append(
+                        (
+                            chain_id_to_idx[c1_raw],
+                            chain_id_to_idx[c2_raw],
+                            int(token_to_restable[res_old_to_token[r1_raw]]),
+                            int(token_to_restable[res_old_to_token[r2_raw]]),
+                            old_to_new_atom[a1_raw],
+                            old_to_new_atom[a2_raw],
+                            bond["type"],
+                        )
                     )
-                )
 
         # determine entity ids
         seqs_to_id = {}
         id_counter = 0
         res_entity_id = []
-        for chain_id in chain_ids:  # np.unique(res_chain_id):
-            chain_res_selector = np.where(chain_id == res_chain_id)[0]
+        chain_res_selectors = [
+            np.flatnonzero(res_chain_id_np == chain_id) for chain_id in chain_ids
+        ]
+        for chain_res_selector in chain_res_selectors:
             seq = "".join(res_data_array["name"][chain_res_selector])
-            if seq not in seqs_to_id.keys():
+            if seq not in seqs_to_id:
                 seqs_to_id[seq] = id_counter
                 id_counter += 1
             res_entity_id.extend([seqs_to_id[seq]] * len(chain_res_selector))
@@ -1597,23 +1599,19 @@ class Structure(NumpySerializable):
         chain_data = []
         total_res = 0
         total_atoms = 0
-        for chain_id in chain_ids:  # np.unique(res_chain_id):
-            chain_res_selector = np.where(chain_id == res_chain_id)[0]
+        for chain_id, chain_res_selector in zip(chain_ids, chain_res_selectors):
             chain_number = chain_id // 26 + 1
             chain_letter = chr(65 + chain_id % 26)
-            num_atoms = (
-                np.array([res[4] for res in res_data_array[chain_res_selector]])
-                .sum()
-                .item()
-            )
+            num_atoms = int(res_data_array["atom_num"][chain_res_selector].sum())
+            first_res = int(chain_res_selector[0])
             chain_data.append(
                 (
                     chain_letter + str(chain_number),
-                    res_mol_type[chain_res_selector[0]].item(),
-                    res_entity_id[chain_res_selector[0]],
-                    res_sym_id[chain_res_selector[0]].item(),
+                    res_mol_type[first_res],
+                    res_entity_id[first_res],
+                    res_sym_id[first_res],
                     chain_id,
-                    res_data[chain_res_selector[0]][3],
+                    res_data[first_res][3],
                     num_atoms,
                     total_res,
                     len(chain_res_selector),
@@ -1623,7 +1621,7 @@ class Structure(NumpySerializable):
             )
             total_res += len(chain_res_selector)
             total_atoms += num_atoms
-        assert total_atoms == len(atom_data)
+        assert total_atoms == total_atoms_built
         assert total_res == len(res_data)
 
         chains = np.array(chain_data, dtype=Chain)
@@ -1638,14 +1636,14 @@ class Structure(NumpySerializable):
             )
 
         data = self(
-            atoms=np.array(atom_data, dtype=Atom),
+            atoms=atoms_array,
             bonds=np.array(bond_data, dtype=Bond),
             residues=res_data_array,
             chains=chains,
             interfaces=np.array([], dtype=Interface),
             mask=np.ones(len(chain_data), dtype=bool),
-            coords=np.array(coords_data, dtype=Coords),
-            ensemble=np.array([(0, len(atom_data))], dtype=Ensemble),
+            coords=coords_array,
+            ensemble=np.array([(0, total_atoms_built)], dtype=Ensemble),
         )
         return data, np.array(designed_atoms), np.array(designed_residues)
 
@@ -1759,7 +1757,6 @@ class Structure(NumpySerializable):
 
 def biotite_array_from_feat(feat):
     struc, _, _ = Structure.from_feat(feat)
-    biotite_atoms = []
 
     chain_names = [re.sub(r"\d+", "", c["name"]) for c in struc.chains]
     chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
@@ -1779,13 +1776,34 @@ def biotite_array_from_feat(feat):
         old_to_new_chainid[old_chainid] = new_chainid
         used_names.append(new_chainid)
 
-    for chain in struc.chains:
-        old_chainid = chain["name"].item()
-        chain_id = old_to_new_chainid[old_chainid]
+    ref_charge = feat["ref_charge"]
+    if torch.is_tensor(ref_charge):
+        ref_charge_np = ref_charge.detach().cpu().numpy()
+    else:
+        ref_charge_np = np.asarray(ref_charge)
 
-        residues = struc.residues[
-            chain["res_idx"] : chain["res_idx"] + chain["res_num"]
-        ]
+    fake_upper = const.fake_element.upper()
+    mask_upper = const.mask_element.upper()
+    formal_charges = const.formal_charges
+
+    all_atoms = struc.atoms
+    all_atom_names = all_atoms["name"].tolist()
+    all_atom_present = all_atoms["is_present"].tolist()
+    all_coords = struc.coords["coords"]
+
+    keep_indices: list[int] = []
+    out_chain_ids: list[str] = []
+    out_res_ids: list[int] = []
+    out_res_names: list[str] = []
+    out_atom_names: list[str] = []
+    out_elements: list[str] = []
+    out_charges: list[int] = []
+
+    for chain in struc.chains:
+        chain_id = old_to_new_chainid[chain["name"].item()]
+        res_start = int(chain["res_idx"])
+        res_end = res_start + int(chain["res_num"])
+        residues = struc.residues[res_start:res_end]
 
         for res in residues:
             # Missing residues are in the seqres but not in the residue table
@@ -1793,50 +1811,51 @@ def biotite_array_from_feat(feat):
                 continue
 
             res_name = res["name"].item()
+            res_id = int(res["res_idx"])
+            res_formal = formal_charges.get(res_name)
+            atom_start = int(res["atom_idx"])
+            atom_end = atom_start + int(res["atom_num"])
 
-            atoms = struc.atoms[res["atom_idx"] : res["atom_idx"] + res["atom_num"]]
-            coords = struc.coords["coords"][
-                res["atom_idx"] : res["atom_idx"] + res["atom_num"]
-            ]
-
-            for atom, coord, atom_idx in zip(
-                atoms,
-                coords,
-                np.arange(res["atom_idx"], res["atom_idx"] + res["atom_num"]),
-            ):
+            for atom_idx in range(atom_start, atom_end):
                 # Skip missing atoms
-                if not atom["is_present"]:
+                if not all_atom_present[atom_idx]:
                     continue
 
-                atom_name = atom["name"].item()
+                atom_name = all_atom_names[atom_idx]
                 element = elem_from_name(atom_name, res_name)
 
                 # Skip fake atoms
-                if (
-                    const.fake_element.upper() in atom_name
-                    or const.mask_element.upper() in atom_name
-                ):
+                if fake_upper in atom_name or mask_upper in atom_name:
                     assert (
                         element == const.fake_element or element == const.mask_element
                     ), "Atom name not consistent with element for possible fake atom."
                     continue
 
-                if res_name in const.formal_charges:
-                    charge = const.formal_charges[res_name][atom_name]
+                if res_formal is not None:
+                    charge = int(res_formal[atom_name])
                 else:
-                    charge = feat["ref_charge"][atom_idx]
-                biotite_atom = biotite.structure.Atom(
-                    coord,
-                    chain_id=chain_id,
-                    res_id=res["res_idx"],
-                    res_name=res_name,
-                    atom_name=atom_name,
-                    element=element,
-                    charge=charge,
-                )
+                    charge = int(ref_charge_np[atom_idx])
 
-                biotite_atoms.append(biotite_atom)
-    atom_array = biotite.structure.array(biotite_atoms)
+                keep_indices.append(atom_idx)
+                out_chain_ids.append(chain_id)
+                out_res_ids.append(res_id)
+                out_res_names.append(res_name)
+                out_atom_names.append(atom_name)
+                out_elements.append(element)
+                out_charges.append(charge)
+
+    n_atoms = len(keep_indices)
+    atom_array = biotite.structure.AtomArray(n_atoms)
+    if n_atoms > 0:
+        atom_array.coord = np.asarray(all_coords[keep_indices], dtype=np.float32)
+        atom_array.chain_id = np.array(out_chain_ids, dtype=atom_array.chain_id.dtype)
+        atom_array.res_id = np.array(out_res_ids, dtype=np.int64)
+        atom_array.res_name = np.array(out_res_names, dtype=atom_array.res_name.dtype)
+        atom_array.atom_name = np.array(out_atom_names, dtype=atom_array.atom_name.dtype)
+        atom_array.element = np.array(out_elements, dtype=atom_array.element.dtype)
+        atom_array.set_annotation("charge", np.array(out_charges, dtype=np.int64))
+    else:
+        atom_array.set_annotation("charge", np.empty(0, dtype=np.int64))
     atom_array.bonds = biotite.structure.connect_via_residue_names(atom_array)
 
     # add design mask

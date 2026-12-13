@@ -1,3 +1,4 @@
+import functools
 import io
 import warnings
 from pathlib import Path
@@ -31,7 +32,7 @@ from boltzgen.data.parse.table import read_metrics_table  # noqa: E402
 from tqdm import tqdm
 
 from boltzgen.data import const
-from boltzgen.data.data import Structure, biotite_array_from_feat
+from boltzgen.data.data import Structure, biotite_array_from_feat, elem_from_name
 from boltzgen.data.write.mmcif import to_mmcif
 from boltzgen.model.loss.validation import factored_lddt_loss, compute_subset_rmsd
 
@@ -597,6 +598,7 @@ def compute_novelty_foldseek(
     return df_novelty
 
 
+@functools.lru_cache(maxsize=4096)
 def _radius(res_name: str, atom_name: str, element: str) -> float:
     """
     ProtOr radius with element fallback.
@@ -611,38 +613,98 @@ def _radius(res_name: str, atom_name: str, element: str) -> float:
     return r if r is not None else 1.8
 
 
-def compute_sasa(structure_path):
+def structure_to_biotite_atoms(structure: Structure, atom_mask=None):
+    """Build a lightweight Biotite AtomArray directly from a Boltz Structure for SASA."""
+    if atom_mask is not None:
+        if torch.is_tensor(atom_mask):
+            mask_np = atom_mask.detach().cpu().numpy().astype(bool, copy=False)
+        else:
+            mask_np = np.asarray(atom_mask, dtype=bool)
+    else:
+        mask_np = None
+
+    fake_upper = const.fake_element.upper()
+    mask_upper = const.mask_element.upper()
+    all_atom_names = structure.atoms["name"].tolist()
+    all_atom_present = structure.atoms["is_present"].tolist()
+    all_coords = structure.coords["coords"]
+
+    keep_indices: list[int] = []
+    out_res_names: list[str] = []
+    out_atom_names: list[str] = []
+    out_elements: list[str] = []
+
+    for chain in structure.chains:
+        res_start = int(chain["res_idx"])
+        res_end = res_start + int(chain["res_num"])
+        for res in structure.residues[res_start:res_end]:
+            if not res["is_present"]:
+                continue
+            res_name = res["name"].item()
+            atom_start = int(res["atom_idx"])
+            atom_end = atom_start + int(res["atom_num"])
+            for atom_idx in range(atom_start, atom_end):
+                if not all_atom_present[atom_idx]:
+                    continue
+                if mask_np is not None and not mask_np[atom_idx]:
+                    continue
+                atom_name = all_atom_names[atom_idx]
+                element = elem_from_name(atom_name, res_name)
+                if fake_upper in atom_name or mask_upper in atom_name:
+                    continue
+                keep_indices.append(atom_idx)
+                out_res_names.append(res_name)
+                out_atom_names.append(atom_name)
+                out_elements.append(element.upper())
+
+    n_atoms = len(keep_indices)
+    atom_array = biotite.structure.AtomArray(n_atoms)
+    if n_atoms > 0:
+        atom_array.coord = np.asarray(all_coords[keep_indices], dtype=np.float32)
+        atom_array.res_name = np.array(out_res_names, dtype=atom_array.res_name.dtype)
+        atom_array.atom_name = np.array(out_atom_names, dtype=atom_array.atom_name.dtype)
+        atom_array.element = np.array(out_elements, dtype=atom_array.element.dtype)
+    return atom_array
+
+
+def compute_sasa(structure_path, atoms=None):
     HYDROPHOBIC_RESIDUES = {"ALA", "VAL", "LEU", "ILE", "MET", "PHE", "PRO", "TRP"}
-    atoms = _load_stack(structure_path)[0]
+    if atoms is None:
+        atoms = _load_stack(structure_path)[0]
+    if len(atoms) == 0:
+        return np.empty((0, 3), dtype=float), np.empty((0,), dtype=float)
     res_names = [
-        bytes(r).decode() if isinstance(r, bytes) else str(r) for r in atoms.res_name
+        bytes(r).decode().strip() if isinstance(r, bytes) else str(r).strip()
+        for r in atoms.res_name
     ]
     atom_names = [
-        bytes(a).decode() if isinstance(a, bytes) else str(a) for a in atoms.atom_name
+        bytes(a).decode().strip() if isinstance(a, bytes) else str(a).strip()
+        for a in atoms.atom_name
     ]
     elements = [
         bytes(e).decode() if isinstance(e, bytes) else str(e) for e in atoms.element
     ]
 
-    radii = np.array(
-        [
-            _radius(rn.strip(), an.strip(), el)
-            for rn, an, el in zip(res_names, atom_names, elements)
-        ],
+    radii = np.fromiter(
+        (_radius(rn, an, el) for rn, an, el in zip(res_names, atom_names, elements)),
         dtype=float,
+        count=len(res_names),
     )
     atom_sasa = sasa(atoms, probe_radius=1.4, point_number=960, vdw_radii=radii)
     mask = (
-        np.array([rn.strip() in HYDROPHOBIC_RESIDUES for rn in res_names])
-        & np.char.startswith(atom_names, "C")
+        np.fromiter(
+            (rn in HYDROPHOBIC_RESIDUES and an.startswith("C") for rn, an in zip(res_names, atom_names)),
+            dtype=bool,
+            count=len(res_names),
+        )
         & (atom_sasa > 0)
     )
 
     return atoms.coord[mask], atom_sasa[mask]
 
 
-def largest_hydrophobic_patch_area(cif_path, distance_cutoff=6.0):
-    result = compute_sasa(cif_path)
+def largest_hydrophobic_patch_area(cif_path, distance_cutoff=6.0, atoms=None):
+    result = compute_sasa(cif_path, atoms=atoms)
     if result is None or result[0].size == 0:
         return np.nan
 
@@ -660,13 +722,24 @@ def largest_hydrophobic_patch_area(cif_path, distance_cutoff=6.0):
     return max_patch_area
 
 
-def get_delta_sasa(path, atom_target_mask, atom_design_mask):
+def get_delta_sasa(path, atom_target_mask, atom_design_mask, atoms=None):
     """Return target SASA lost on binding, unbound SASA and bound SASA."""
-    stack = _load_stack(path)
-    atoms = stack[0]
-    bound_mask = atom_design_mask | atom_target_mask
+    if atoms is None:
+        stack = _load_stack(path)
+        atoms = stack[0]
+    target_mask_np = (
+        atom_target_mask.detach().cpu().numpy().astype(bool, copy=False)
+        if torch.is_tensor(atom_target_mask)
+        else np.asarray(atom_target_mask, dtype=bool)
+    )
+    design_mask_np = (
+        atom_design_mask.detach().cpu().numpy().astype(bool, copy=False)
+        if torch.is_tensor(atom_design_mask)
+        else np.asarray(atom_design_mask, dtype=bool)
+    )
+    bound_mask = design_mask_np | target_mask_np
     atoms_bound = atoms[bound_mask]
-    target_atoms = atoms[atom_target_mask]
+    target_atoms = atoms[target_mask_np]
 
     # The surface area of an empty target, and hence its burial, is zero.
     # Biotite cannot calculate SASA for an empty coordinate array.
@@ -683,8 +756,10 @@ def get_delta_sasa(path, atom_target_mask, atom_design_mask):
     ]
     elem = [e.decode() if isinstance(e, bytes) else str(e) for e in atoms.element]
 
-    radii = np.array(
-        [_radius(rn, an, el) for rn, an, el in zip(res, atm, elem)], dtype=float
+    radii = np.fromiter(
+        (_radius(rn, an, el) for rn, an, el in zip(res, atm, elem)),
+        dtype=float,
+        count=len(res),
     )
 
     radii_bound = radii[bound_mask]
@@ -696,17 +771,10 @@ def get_delta_sasa(path, atom_target_mask, atom_design_mask):
         vdw_radii=radii_bound,
     )
 
-    target_in_bound = atom_target_mask[bound_mask]
+    target_in_bound = target_mask_np[bound_mask]
     target_bound = area_bound[target_in_bound].sum()
 
-    target_res = [r for r, m in zip(res, atom_target_mask) if m]
-    target_atm = [a for a, m in zip(atm, atom_target_mask) if m]
-    target_elem = [e for e, m in zip(elem, atom_target_mask) if m]
-
-    radii_lig = np.array(
-        [_radius(rn, an, el) for rn, an, el in zip(target_res, target_atm, target_elem)],
-        dtype=float,
-    )
+    radii_lig = radii[target_mask_np]
     target_area = sasa(
         target_atoms,
         probe_radius=1.4,
@@ -876,71 +944,51 @@ def calc_hydrophobicity(seq: str) -> float:
 ########################################################################################################
 
 
+@functools.lru_cache(maxsize=64)
+def _get_motif_set_cached(modality="antibody", peptide_type="linear"):
+    if modality == "antibody":
+        return (
+            ("DeAmdH", re.compile(r"N[GS]")),
+            ("DeAmdM", re.compile(r"N[AHNT]")),
+            ("DeAmdL", re.compile(r"[STK]N")),
+            ("Ngly", re.compile(r"N[^P][ST]")),
+            ("Isom", re.compile(r"D[DGHST]")),
+            ("Isomer", re.compile(r"DG|DS|DD")),
+            ("FragH", re.compile(r"DP")),
+            ("FragM", re.compile(r"TS")),
+            ("TrpOx", re.compile(r"W")),
+            ("MetOx", re.compile(r"M")),
+            ("Hydro", re.compile(r"NP")),
+            ("IntBind", re.compile(r"GPR|RGD|RYD|LDV|DGE|KGD|NGR")),
+            ("Polyreactive", re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|WxW")),
+            ("AggPatch", re.compile(r"FHW")),
+            ("ViscPatch", re.compile(r"HYF|HWH")),
+        )
+    elif modality == "peptide":
+        motifs = [
+            ("AspBridge", re.compile(r"N[GSQA]")),
+            ("AspCleave", re.compile(r"D[PGS]")),
+            ("NTCycl", re.compile(r"^[QN]")),
+            ("ProtTryp", re.compile(r"[KR](?=.)")),
+            ("DPP4", re.compile(r"^[PX]?[AP]")),
+            ("MetOx", re.compile(r"M")),
+            ("TrpOx", re.compile(r"W")),
+            ("HydroPatch", re.compile(r"[FILVWY]{3,}")),
+        ]
+        if peptide_type == "cyclic":
+            motifs = [(k, v) for k, v in motifs if k not in ("NTCycl", "DPP4")]
+        return tuple(motifs)
+    else:
+        raise ValueError(f"Unknown modality: {modality}")
+
+
 def get_motif_set(modality="antibody", peptide_type="linear"):
     """
     Returns a dict of motif_name -> compiled regex for the given modality.
     modality: 'antibody' or 'peptide'
     peptide_type: 'linear' or 'cyclic' (only for peptide modality)
-
-
     """
-    if modality == "antibody":
-        return {
-            "DeAmdH": re.compile(r"N[GS]"),  # High-risk deamidation
-            "DeAmdM": re.compile(r"N[AHNT]"),  # Medium-risk deamidation
-            "DeAmdL": re.compile(r"[STK]N"),  # Low-risk deamidation
-            "Ngly": re.compile(r"N[^P][ST]"),  # N-glycosylation sites
-            "Isom": re.compile(r"D[DG HST]".replace(" ", "")),  # Isomerization
-            "Isomer": re.compile(r"DG|DS|DD"),  # Isomerization variants
-            "FragH": re.compile(r"DP"),  # High fragmentation risk
-            "FragM": re.compile(r"TS"),  # Medium fragmentation risk
-            "TrpOx": re.compile(r"W"),  # Tryptophan oxidation
-            "MetOx": re.compile(r"M"),  # Methionine oxidation
-            "Hydro": re.compile(r"NP"),  # Hydrolysis prone
-            "IntBind": re.compile(r"GPR|RGD|RYD|LDV|DGE|KGD|NGR"),  # Integrin binding
-            "Polyreactive": re.compile(
-                r"GGG|GG|RR|VG|VVV|WWW|YY|WxW"
-            ),  # Polyreactivity
-            "AggPatch": re.compile(r"FHW"),  # Aggregation patches
-            "ViscPatch": re.compile(r"HYF|HWH"),  # Viscosity patches
-            "DeAmdH": re.compile(r"N[GS]"),
-            "DeAmdM": re.compile(r"N[AHNT]"),
-            "DeAmdL": re.compile(r"[STK]N"),
-            "Ngly": re.compile(r"N[^P][ST]"),
-            "Isom": re.compile(r"D[DG HST]".replace(" ", "")),
-            "Isomer": re.compile(r"DG|DS|DD"),
-            "FragH": re.compile(r"DP"),
-            "FragM": re.compile(r"TS"),
-            "TrpOx": re.compile(r"W"),
-            "MetOx": re.compile(r"M"),
-            "Hydro": re.compile(r"NP"),
-            "IntBind": re.compile(r"GPR|RGD|RYD|LDV|DGE|KGD|NGR"),
-            "Polyreactive": re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|WxW"),
-            "AggPatch": re.compile(r"FHW"),
-            "ViscPatch": re.compile(r"HYF|HWH"),
-        }
-    elif modality == "peptide":
-        motifs = {
-            "AspBridge": re.compile(r"N[GSQA]"),  # Deamidation hotspots
-            "AspCleave": re.compile(r"D[PGS]"),  # Acidic cleavage sites
-            "NTCycl": re.compile(r"^[QN]"),  # N-terminal cyclization
-            "ProtTryp": re.compile(r"[KR](?=.)"),  # Trypsin cleavage sites
-            "DPP4": re.compile(r"^[PX]?[AP]"),  # DPP4 cleavage sites
-            "MetOx": re.compile(r"M"),  # Methionine oxidation
-            "TrpOx": re.compile(r"W"),  # Tryptophan oxidation
-            "HydroPatch": re.compile(r"[FILVWY]{3,}"),  # Hydrophobic patches
-        }
-        if peptide_type == "cyclic":
-            # remove N-term liabilities for cyclic peptides
-            motifs.pop("NTCycl", None)
-            motifs.pop("DPP4", None)
-        elif peptide_type == "linear":
-            # For linear peptides, we handle cysteine pairing separately
-            # so we don't include CysOx in the motif set
-            pass
-        return motifs
-    else:
-        raise ValueError(f"Unknown modality: {modality}")
+    return dict(_get_motif_set_cached(modality, peptide_type))
 
 
 def severity_score(name):

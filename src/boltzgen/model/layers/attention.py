@@ -68,6 +68,7 @@ class AttentionPairBias(nn.Module):
         mask: Tensor,
         k_in: Tensor,
         multiplicity: int = 1,
+        use_kernels: bool = False,
     ) -> Tensor:
         """Forward pass.
 
@@ -109,8 +110,40 @@ class AttentionPairBias(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        bias = self.proj_z(z)
-        bias = bias.repeat_interleave(multiplicity, 0)
+        def _fallback_proj_z(z_in: Tensor) -> Tensor:
+            if (
+                self.compute_pair_bias
+                and isinstance(self.proj_z, nn.Sequential)
+                and len(self.proj_z) >= 1
+                and getattr(self.proj_z[0], "weight", None) is not None
+                and not torch.is_autocast_enabled(z_in.device.type)
+            ):
+                w_dtype = self.proj_z[0].weight.dtype
+                if z_in.dtype != w_dtype:
+                    z_in = z_in.to(w_dtype)
+            return self.proj_z(z_in)
+
+        if (
+            use_kernels
+            and self.compute_pair_bias
+            and not self.training
+            and not torch.is_grad_enabled()
+            and isinstance(self.proj_z, nn.Sequential)
+            and len(self.proj_z) >= 2
+        ):
+            from boltzgen.model.kernels.pair_bias import (
+                fused_proj_z,
+                fused_proj_z_supported,
+            )
+
+            if fused_proj_z_supported(z, self.proj_z[0], self.proj_z[1]):
+                bias = fused_proj_z(z, self.proj_z[0], self.proj_z[1])
+            else:
+                bias = _fallback_proj_z(z)
+        else:
+            bias = _fallback_proj_z(z)
+        if multiplicity > 1:
+            bias = bias.repeat_interleave(multiplicity, 0)
 
         g = self.proj_g(s)
         g.sigmoid_()

@@ -7,6 +7,18 @@ import numpy as np
 import torch
 
 
+def _backward_attend_mask(decoding_order, E_idx):
+    """Compute mask_attend[b, q, k, 0] = 1 iff rank(q) > rank(E_idx[b, q, k]) in O(B*L*K)."""
+    _, L = decoding_order.shape
+    inv_order = torch.argsort(decoding_order, dim=-1)
+    if inv_order.shape[0] == 1 and E_idx.shape[0] > 1:
+        inv_order = inv_order.expand(E_idx.shape[0], -1)
+    neighbor_ranks = torch.gather(
+        inv_order.unsqueeze(1).expand(-1, L, -1), 2, E_idx
+    )
+    return (inv_order.unsqueeze(-1) > neighbor_ranks).float().unsqueeze(-1)
+
+
 class ProteinMPNN(torch.nn.Module):
     def __init__(
         self,
@@ -221,16 +233,7 @@ class ProteinMPNN(torch.nn.Module):
         )  # [numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
         if len(symmetry_list_of_lists[0]) == 0 and len(symmetry_list_of_lists) == 1:
             E_idx = E_idx.repeat(B_decoder, 1, 1)
-            permutation_matrix_reverse = torch.nn.functional.one_hot(
-                decoding_order, num_classes=L
-            ).float()
-            order_mask_backward = torch.einsum(
-                "ij, biq, bjp->bqp",
-                (1 - torch.triu(torch.ones(L, L, device=device))),
-                permutation_matrix_reverse,
-                permutation_matrix_reverse,
-            )
-            mask_attend = torch.gather(order_mask_backward, 2, E_idx).unsqueeze(-1)
+            mask_attend = _backward_attend_mask(decoding_order, E_idx)
             mask_1D = mask.view([B, L, 1, 1])
             mask_bw = mask_1D * mask_attend
             mask_fw = mask_1D * (1.0 - mask_attend)
@@ -360,28 +363,22 @@ class ProteinMPNN(torch.nn.Module):
                     symmetry_weights[item] = symmetry_weights_list_of_lists[i1][i2]
 
             new_decoding_order = []
-            for t_dec in list(decoding_order[0,].cpu().data.numpy()):
-                if t_dec not in list(itertools.chain(*new_decoding_order)):
-                    list_a = [item for item in symmetry_list_of_lists if t_dec in item]
-                    if list_a:
-                        new_decoding_order.append(list_a[0])
-                    else:
-                        new_decoding_order.append([t_dec])
+            seen = set()
+            sym_lookup = {}
+            for item in symmetry_list_of_lists:
+                for pos in item:
+                    sym_lookup.setdefault(pos, item)
+            for t_dec in decoding_order[0].cpu().tolist():
+                if t_dec not in seen:
+                    group = sym_lookup.get(t_dec, [t_dec])
+                    new_decoding_order.append(group)
+                    seen.update(group)
 
             decoding_order = torch.tensor(
                 list(itertools.chain(*new_decoding_order)), device=device
             )[None,].repeat(B, 1)
 
-            permutation_matrix_reverse = torch.nn.functional.one_hot(
-                decoding_order, num_classes=L
-            ).float()
-            order_mask_backward = torch.einsum(
-                "ij, biq, bjp->bqp",
-                (1 - torch.triu(torch.ones(L, L, device=device))),
-                permutation_matrix_reverse,
-                permutation_matrix_reverse,
-            )
-            mask_attend = torch.gather(order_mask_backward, 2, E_idx).unsqueeze(-1)
+            mask_attend = _backward_attend_mask(decoding_order, E_idx)
             mask_1D = mask.view([B, L, 1, 1])
             mask_bw = mask_1D * mask_attend
             mask_fw = mask_1D * (1.0 - mask_attend)
@@ -591,43 +588,28 @@ class ProteinMPNN(torch.nn.Module):
         )  # [numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
         if len(symmetry_list_of_lists[0]) == 0 and len(symmetry_list_of_lists) == 1:
             E_idx = E_idx.repeat(B_decoder, 1, 1)
-            permutation_matrix_reverse = torch.nn.functional.one_hot(
-                decoding_order, num_classes=L
-            ).float()
-            order_mask_backward = torch.einsum(
-                "ij, biq, bjp->bqp",
-                (1 - torch.triu(torch.ones(L, L, device=device))),
-                permutation_matrix_reverse,
-                permutation_matrix_reverse,
-            )
-            mask_attend = torch.gather(order_mask_backward, 2, E_idx).unsqueeze(-1)
+            mask_attend = _backward_attend_mask(decoding_order, E_idx)
             mask_1D = mask.view([B, L, 1, 1])
             mask_bw = mask_1D * mask_attend
             mask_fw = mask_1D * (1.0 - mask_attend)
         else:
             new_decoding_order = []
-            for t_dec in list(decoding_order[0,].cpu().data.numpy()):
-                if t_dec not in list(itertools.chain(*new_decoding_order)):
-                    list_a = [item for item in symmetry_list_of_lists if t_dec in item]
-                    if list_a:
-                        new_decoding_order.append(list_a[0])
-                    else:
-                        new_decoding_order.append([t_dec])
+            seen = set()
+            sym_lookup = {}
+            for item in symmetry_list_of_lists:
+                for pos in item:
+                    sym_lookup.setdefault(pos, item)
+            for t_dec in decoding_order[0].cpu().tolist():
+                if t_dec not in seen:
+                    group = sym_lookup.get(t_dec, [t_dec])
+                    new_decoding_order.append(group)
+                    seen.update(group)
 
             decoding_order = torch.tensor(
                 list(itertools.chain(*new_decoding_order)), device=device
             )[None,].repeat(B, 1)
 
-            permutation_matrix_reverse = torch.nn.functional.one_hot(
-                decoding_order, num_classes=L
-            ).float()
-            order_mask_backward = torch.einsum(
-                "ij, biq, bjp->bqp",
-                (1 - torch.triu(torch.ones(L, L, device=device))),
-                permutation_matrix_reverse,
-                permutation_matrix_reverse,
-            )
-            mask_attend = torch.gather(order_mask_backward, 2, E_idx).unsqueeze(-1)
+            mask_attend = _backward_attend_mask(decoding_order, E_idx)
             mask_1D = mask.view([B, L, 1, 1])
             mask_bw = mask_1D * mask_attend
             mask_fw = mask_1D * (1.0 - mask_attend)
@@ -1381,14 +1363,18 @@ class ProteinFeatures(torch.nn.Module):
         return RBF
 
     def _get_rbf(self, A, B, E_idx):
-        D_A_B = torch.sqrt(
-            torch.sum((A[:, :, None, :] - B[:, None, :, :]) ** 2, -1) + 1e-6
-        )  # [B, L, L]
-        D_A_B_neighbors = gather_edges(D_A_B[:, :, :, None], E_idx)[
-            :, :, :, 0
-        ]  # [B,L,K]
+        B_neighbors = gather_nodes(B, E_idx)  # [B, L, K, 3]
+        D_A_B_neighbors = torch.sqrt(
+            torch.sum((A[:, :, None, :] - B_neighbors) ** 2, -1) + 1e-6
+        )  # [B, L, K]
         RBF_A_B = self._rbf(D_A_B_neighbors)
         return RBF_A_B
+
+    def _get_rbf_from_neighbors(self, A, B_neighbors):
+        D_A_B_neighbors = torch.sqrt(
+            torch.sum((A[:, :, None, :] - B_neighbors) ** 2, -1) + 1e-6
+        )  # [B, L, K]
+        return self._rbf(D_A_B_neighbors)
 
     def forward(self, input_features):
         X = input_features["X"]
@@ -1410,41 +1396,48 @@ class ProteinFeatures(torch.nn.Module):
 
         D_neighbors, E_idx = self._dist(Ca, mask)
 
-        RBF_all = []
-        RBF_all.append(self._rbf(D_neighbors))  # Ca-Ca
-        RBF_all.append(self._get_rbf(N, N, E_idx))  # N-N
-        RBF_all.append(self._get_rbf(C, C, E_idx))  # C-C
-        RBF_all.append(self._get_rbf(O, O, E_idx))  # O-O
-        RBF_all.append(self._get_rbf(Cb, Cb, E_idx))  # Cb-Cb
-        RBF_all.append(self._get_rbf(Ca, N, E_idx))  # Ca-N
-        RBF_all.append(self._get_rbf(Ca, C, E_idx))  # Ca-C
-        RBF_all.append(self._get_rbf(Ca, O, E_idx))  # Ca-O
-        RBF_all.append(self._get_rbf(Ca, Cb, E_idx))  # Ca-Cb
-        RBF_all.append(self._get_rbf(N, C, E_idx))  # N-C
-        RBF_all.append(self._get_rbf(N, O, E_idx))  # N-O
-        RBF_all.append(self._get_rbf(N, Cb, E_idx))  # N-Cb
-        RBF_all.append(self._get_rbf(Cb, C, E_idx))  # Cb-C
-        RBF_all.append(self._get_rbf(Cb, O, E_idx))  # Cb-O
-        RBF_all.append(self._get_rbf(O, C, E_idx))  # O-C
-        RBF_all.append(self._get_rbf(N, Ca, E_idx))  # N-Ca
-        RBF_all.append(self._get_rbf(C, Ca, E_idx))  # C-Ca
-        RBF_all.append(self._get_rbf(O, Ca, E_idx))  # O-Ca
-        RBF_all.append(self._get_rbf(Cb, Ca, E_idx))  # Cb-Ca
-        RBF_all.append(self._get_rbf(C, N, E_idx))  # C-N
-        RBF_all.append(self._get_rbf(O, N, E_idx))  # O-N
-        RBF_all.append(self._get_rbf(Cb, N, E_idx))  # Cb-N
-        RBF_all.append(self._get_rbf(C, Cb, E_idx))  # C-Cb
-        RBF_all.append(self._get_rbf(O, Cb, E_idx))  # O-Cb
-        RBF_all.append(self._get_rbf(C, O, E_idx))  # C-O
+        # Gather all 5 backbone atom neighbor coordinates once: O(L*K) vs 24x O(L^2).
+        all_atoms = torch.cat([Ca, N, C, O, Cb], dim=-1)  # [B, L, 15]
+        all_neighbors = gather_nodes(all_atoms, E_idx)  # [B, L, K, 15]
+        Ca_n, N_n, C_n, O_n, Cb_n = all_neighbors.split(3, dim=-1)
+
+        RBF_all = [
+            self._rbf(D_neighbors),  # Ca-Ca
+            self._get_rbf_from_neighbors(N, N_n),  # N-N
+            self._get_rbf_from_neighbors(C, C_n),  # C-C
+            self._get_rbf_from_neighbors(O, O_n),  # O-O
+            self._get_rbf_from_neighbors(Cb, Cb_n),  # Cb-Cb
+            self._get_rbf_from_neighbors(Ca, N_n),  # Ca-N
+            self._get_rbf_from_neighbors(Ca, C_n),  # Ca-C
+            self._get_rbf_from_neighbors(Ca, O_n),  # Ca-O
+            self._get_rbf_from_neighbors(Ca, Cb_n),  # Ca-Cb
+            self._get_rbf_from_neighbors(N, C_n),  # N-C
+            self._get_rbf_from_neighbors(N, O_n),  # N-O
+            self._get_rbf_from_neighbors(N, Cb_n),  # N-Cb
+            self._get_rbf_from_neighbors(Cb, C_n),  # Cb-C
+            self._get_rbf_from_neighbors(Cb, O_n),  # Cb-O
+            self._get_rbf_from_neighbors(O, C_n),  # O-C
+            self._get_rbf_from_neighbors(N, Ca_n),  # N-Ca
+            self._get_rbf_from_neighbors(C, Ca_n),  # C-Ca
+            self._get_rbf_from_neighbors(O, Ca_n),  # O-Ca
+            self._get_rbf_from_neighbors(Cb, Ca_n),  # Cb-Ca
+            self._get_rbf_from_neighbors(C, N_n),  # C-N
+            self._get_rbf_from_neighbors(O, N_n),  # O-N
+            self._get_rbf_from_neighbors(Cb, N_n),  # Cb-N
+            self._get_rbf_from_neighbors(C, Cb_n),  # C-Cb
+            self._get_rbf_from_neighbors(O, Cb_n),  # O-Cb
+            self._get_rbf_from_neighbors(C, O_n),  # C-O
+        ]
         RBF_all = torch.cat(tuple(RBF_all), dim=-1)
 
-        offset = R_idx[:, :, None] - R_idx[:, None, :]
-        offset = gather_edges(offset[:, :, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
+        L_len = R_idx.shape[1]
+        R_idx_n = torch.gather(R_idx.unsqueeze(1).expand(-1, L_len, -1), 2, E_idx)
+        offset = R_idx.unsqueeze(-1) - R_idx_n  # [B, L, K]
 
-        d_chains = (
-            (chain_labels[:, :, None] - chain_labels[:, None, :]) == 0
-        ).long()  # find self vs non-self interaction
-        E_chains = gather_edges(d_chains[:, :, :, None], E_idx)[:, :, :, 0]
+        chain_n = torch.gather(
+            chain_labels.unsqueeze(1).expand(-1, L_len, -1), 2, E_idx
+        )
+        E_chains = (chain_labels.unsqueeze(-1) == chain_n).long()
         E_positional = self.embeddings(offset.long(), E_chains)
         E = torch.cat((E_positional, RBF_all), -1)
         E = self.edge_embedding(E)

@@ -168,21 +168,38 @@ class SolubleMPNN(LightningModule):
             [convert_atom_name(name) for name in ("N", "CA", "C", "O")]
         )
         matches = (names[:, :, None, :] == backbone_names[None, None]).all(-1)
-        bb_map = (
-            batch["atom_to_token"].transpose(1, 2)[:, :, None, :].bool()
-            & matches.transpose(1, 2)[:, None]
-            & batch["atom_pad_mask"][:, None, None, :].bool()
-        ).to(coords.dtype)
-        backbone = torch.einsum("blam,bmd->blad", bb_map, coords)
-        resolved = (
-            torch.einsum(
-                "blam,bm->bla", bb_map, batch["atom_resolved_mask"].to(coords.dtype)
-            )
-            .bool()
-            .all(-1)
+        # Sparse O(M) backbone extraction equivalent to dense [1, L, 4, M] bb_map.
+        bb_atom_match = matches[0] & batch["atom_pad_mask"][0].bool()[:, None]
+        has_bb_name = bb_atom_match.any(-1)
+        bb_atom_idx, bb_tok_idx = torch.nonzero(
+            batch["atom_to_token"][0].bool() & has_bb_name[:, None], as_tuple=True
         )
-        # Missing/atomized backbones can map several slots to the same atom.
-        complete = (bb_map.sum(-1) == 1).all(-1) & (bb_map.sum(-2) <= 1).all(-1)
+        num_tokens = batch["atom_to_token"].shape[2]
+        slot_idx = bb_atom_match[bb_atom_idx].to(torch.long).argmax(-1)
+        slot_counts = torch.zeros((num_tokens, 4), dtype=torch.long, device=coords.device)
+        backbone_flat = torch.zeros(
+            (num_tokens, 4, 3), dtype=coords.dtype, device=coords.device
+        )
+        resolved_counts = torch.zeros(
+            (num_tokens, 4), dtype=coords.dtype, device=coords.device
+        )
+        if bb_atom_idx.numel() > 0:
+            slot_counts.index_put_(
+                (bb_tok_idx, slot_idx),
+                torch.ones_like(bb_tok_idx),
+                accumulate=True,
+            )
+            backbone_flat.index_put_(
+                (bb_tok_idx, slot_idx), coords[0, bb_atom_idx], accumulate=True
+            )
+            resolved_counts.index_put_(
+                (bb_tok_idx, slot_idx),
+                batch["atom_resolved_mask"][0, bb_atom_idx].to(coords.dtype),
+                accumulate=True,
+            )
+        backbone = backbone_flat.unsqueeze(0)
+        resolved = resolved_counts.bool().all(-1).unsqueeze(0)
+        complete = (slot_counts == 1).all(-1).unsqueeze(0)
         protein = batch["mol_type"] == const.chain_type_ids["PROTEIN"]
         valid = (
             protein
@@ -282,25 +299,30 @@ class PredictSolubleMPNN(Task):
         if len(self.data.predict_set) == 0:
             logger.info("No predictions required")
             return
-        if self.matmul_precision is not None:
-            torch.set_float32_matmul_precision(self.matmul_precision)
-        model = SolubleMPNN(
-            self.checkpoint,
-            self.sampling_temperature,
-            self.inverse_fold_restriction,
-            self.tie_symmetric_sequences,
-        ).eval()
-        callbacks = [self.writer]
-        if os.environ.get("BOLTZGEN_PIPELINE_STEP"):
-            callbacks.append(PipelineProgressBar())
-        trainer_args = dict(self.trainer)
-        devices = trainer_args.get("devices", 1)
-        num_samples = len(self.data.predict_set)
-        if isinstance(devices, (list, tuple, ListConfig)):
-            trainer_args["devices"] = list(devices)[:num_samples]
-        elif isinstance(devices, int) and devices > num_samples:
-            trainer_args["devices"] = num_samples
-        trainer = Trainer(
-            default_root_dir=self.output, callbacks=callbacks, **trainer_args
-        )
-        trainer.predict(model, datamodule=self.data, return_predictions=False)
+        prev_matmul_precision = torch.get_float32_matmul_precision()
+        try:
+            if self.matmul_precision is not None:
+                torch.set_float32_matmul_precision(self.matmul_precision)
+            model = SolubleMPNN(
+                self.checkpoint,
+                self.sampling_temperature,
+                self.inverse_fold_restriction,
+                self.tie_symmetric_sequences,
+            ).eval()
+            callbacks = [self.writer]
+            if os.environ.get("BOLTZGEN_PIPELINE_STEP"):
+                callbacks.append(PipelineProgressBar())
+            trainer_args = dict(self.trainer)
+            devices = trainer_args.get("devices", 1)
+            num_samples = len(self.data.predict_set)
+            if isinstance(devices, (list, tuple, ListConfig)):
+                trainer_args["devices"] = list(devices)[:num_samples]
+            elif isinstance(devices, int) and devices > num_samples:
+                trainer_args["devices"] = num_samples
+            trainer = Trainer(
+                default_root_dir=self.output, callbacks=callbacks, **trainer_args
+            )
+            trainer.predict(model, datamodule=self.data, return_predictions=False)
+        finally:
+            if self.matmul_precision is not None:
+                torch.set_float32_matmul_precision(prev_matmul_precision)

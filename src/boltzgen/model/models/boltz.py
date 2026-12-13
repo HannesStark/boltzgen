@@ -1,3 +1,4 @@
+import bisect
 from math import e
 
 import math
@@ -51,6 +52,20 @@ from boltzgen.model.modules.inverse_fold import (
 )
 
 import torch
+
+
+def _schedule_position(module: Any, batch_idx: int) -> int:
+    """Return global 0-based sample ordinal across single- and multi-GPU prediction."""
+    trainer = getattr(module, "_trainer", None)
+    if trainer is not None:
+        world_size = max(1, int(getattr(trainer, "world_size", 1)))
+        global_rank = int(getattr(trainer, "global_rank", 0))
+        return global_rank + batch_idx * world_size
+    return int(getattr(module, "inference_counter", batch_idx))
+
+
+def _invalidate_boltz_caches_hook(module, _incompatible) -> None:
+    module._invalidate_inference_caches()
 
 
 class Boltz(LightningModule):
@@ -186,15 +201,16 @@ class Boltz(LightningModule):
 
         # Training metrics
         if validate_structure:
-            self.train_confidence_loss_logger = MeanMetric()
-            self.train_confidence_loss_dict_logger = nn.ModuleDict()
-            for m in [
-                "plddt_loss",
-                "resolved_loss",
-                "pde_loss",
-                "pae_loss",
-            ]:
-                self.train_confidence_loss_dict_logger[m] = MeanMetric()
+            with torch.device("cpu"):
+                self.train_confidence_loss_logger = MeanMetric()
+                self.train_confidence_loss_dict_logger = nn.ModuleDict()
+                for m in [
+                    "plddt_loss",
+                    "resolved_loss",
+                    "pde_loss",
+                    "pae_loss",
+                ]:
+                    self.train_confidence_loss_dict_logger[m] = MeanMetric()
 
         if "affinity_args" not in affinity_model_args:
             affinity_model_args["affinity_args"] = {}
@@ -397,6 +413,16 @@ class Boltz(LightningModule):
             print(
                 "skip_batch_by_single_rep is on. Will skip training step if single representation has unstable magnitude."
             )
+        self.register_load_state_dict_post_hook(_invalidate_boltz_caches_hook)
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._invalidate_inference_caches()
+        return super().train(mode)
+
+    def _apply(self, fn, recurse: bool = True):
+        self._invalidate_inference_caches()
+        return super()._apply(fn, recurse=recurse)
 
     def setup(self, stage: str) -> None:
         """Set the model for training, validation."""
@@ -439,10 +465,10 @@ class Boltz(LightningModule):
             fractions = [self.first_checkpoint_num_samples] + [
                 ckpt["checkpoint"]["num_samples"] for ckpt in self.checkpoint_list
             ]
-            cumulative_samples = np.cumsum(
-                [int(math.ceil(f * self.total_samples)) for f in fractions]
-            )
-            self.switch_points = cumulative_samples.tolist()
+            cumulative_samples = [
+                int(math.ceil(f * self.total_samples)) for f in np.cumsum(fractions)
+            ]
+            self.switch_points = cumulative_samples
 
             self.checkpoint_paths = [
                 ckpt["checkpoint"]["path"] for ckpt in self.checkpoint_list
@@ -450,6 +476,7 @@ class Boltz(LightningModule):
             for path in self.checkpoint_paths:
                 if not Path(path).exists():
                     raise ValueError(f"Missing checkpoint path: {path}")
+            self.current_checkpoint_index = -1
             self.next_switch_point = (
                 self.switch_points[0] if self.switch_points else None
             )
@@ -460,10 +487,10 @@ class Boltz(LightningModule):
                 item["step_scale"] for item in self.step_scale_schedule
             ]
             fractions = [item["period"] for item in self.step_scale_schedule]
-            cumulative_samples = np.cumsum(
-                [int(f * self.total_samples) for f in fractions]
-            )
-            self.step_scale_switch_points = cumulative_samples.tolist()
+            cumulative_samples = [
+                int(f * self.total_samples) for f in np.cumsum(fractions)
+            ]
+            self.step_scale_switch_points = cumulative_samples
             self.current_step_scale_index = 0
             self.next_step_scale_switch_point = self.step_scale_switch_points[0]
             self.current_step_scale = self.step_scale_values[0]
@@ -474,20 +501,279 @@ class Boltz(LightningModule):
                 item["noise_scale"] for item in self.noise_scale_schedule
             ]
             fractions = [item["period"] for item in self.noise_scale_schedule]
-            cumulative_samples = np.cumsum(
-                [int(f * self.total_samples) for f in fractions]
-            )
-            self.noise_scale_switch_points = cumulative_samples.tolist()
+            cumulative_samples = [
+                int(f * self.total_samples) for f in np.cumsum(fractions)
+            ]
+            self.noise_scale_switch_points = cumulative_samples
             self.current_noise_scale_index = 0
             self.next_noise_scale_switch_point = self.noise_scale_switch_points[0]
             self.current_noise_scale = self.noise_scale_values[0]
 
+    def _invalidate_inference_caches(self) -> None:
+        """Invalidate any cached packed weights or captured CUDA graphs after weight changes."""
+        from boltzgen.model.kernels.atom import invalidate_atom_cache
+        from boltzgen.model.kernels.dit import invalidate_dit_cache
+
+        for module in self.modules():
+            if module is self:
+                continue
+            reset = getattr(module, "_invalidate_inference_caches", None)
+            if reset is not None:
+                reset()
+            inv_graph = getattr(module, "invalidate_graph_cache", None)
+            if inv_graph is not None:
+                inv_graph()
+            inv_cache = getattr(module, "invalidate_cache", None)
+            if inv_cache is not None:
+                inv_cache()
+        if hasattr(self, "structure_module") and hasattr(
+            self.structure_module, "score_model"
+        ):
+            score_model = self.structure_module.score_model
+            invalidate_atom_cache(score_model)
+            if hasattr(score_model, "token_transformer"):
+                invalidate_dit_cache(score_model.token_transformer)
+
+    @staticmethod
+    def _remap_legacy_state_dict_keys(state_dict: dict) -> dict:
+        if any(".token_transformer_layers.0." in k for k in state_dict):
+            return {
+                k.replace(".token_transformer_layers.0.", ".token_transformer."): v
+                for k, v in state_dict.items()
+            }
+        return state_dict
+
     def load_checkpoint_weights(self, checkpoint_path):
-        checkpoint = torch.load(
-            checkpoint_path, map_location=self.device, weights_only=False
-        )
-        self.load_state_dict(checkpoint["state_dict"], strict=False)
+        try:
+            checkpoint = torch.load(
+                checkpoint_path, map_location="cpu", weights_only=False, mmap=True
+            )
+        except (RuntimeError, TypeError, OSError):
+            checkpoint = torch.load(
+                checkpoint_path, map_location=self.device, weights_only=False
+            )
+        state_dict = self._remap_legacy_state_dict_keys(checkpoint["state_dict"])
+        self.load_state_dict(state_dict, strict=False)
+        self._invalidate_inference_caches()
         print(f"Loaded weights from {checkpoint_path}")
+
+    @classmethod
+    def _try_fast_meta_load(
+        cls,
+        checkpoint_path,
+        map_location=None,
+        hparams_file=None,
+        strict: Optional[bool] = None,
+        weights_only: Optional[bool] = None,
+        **kwargs,
+    ):
+        """Fast meta-device + mmap strict checkpoint load skipping CPU weight init."""
+        if (
+            hparams_file is not None
+            or strict is False
+            or kwargs.get("ignore_ckpt_shape_mismatch", False)
+            or not isinstance(checkpoint_path, (str, Path))
+        ):
+            return None
+
+        try:
+            import inspect
+            from pytorch_lightning.core.saving import (
+                CHECKPOINT_PAST_HPARAMS_KEYS,
+                _convert_loaded_hparams,
+                _default_map_location,
+                _pl_migrate_checkpoint,
+                pl_legacy_patch,
+                pl_load,
+            )
+            from pytorch_lightning.utilities.model_helpers import is_overridden
+            from pytorch_lightning.utilities.parsing import parse_class_init_keys
+        except ImportError:
+            return None
+
+        resolved_map = map_location or _default_map_location
+        can_mmap = (
+            map_location == "cpu"
+            or (isinstance(map_location, torch.device) and map_location.type == "cpu")
+            or (map_location is None and not torch.cuda.is_available())
+        )
+        with pl_legacy_patch():
+            if can_mmap:
+                try:
+                    checkpoint = torch.load(
+                        checkpoint_path,
+                        map_location="cpu",
+                        weights_only=weights_only,
+                        mmap=True,
+                    )
+                except (RuntimeError, TypeError, OSError):
+                    checkpoint = pl_load(
+                        checkpoint_path,
+                        map_location=resolved_map,
+                        weights_only=weights_only,
+                    )
+            else:
+                checkpoint = pl_load(
+                    checkpoint_path,
+                    map_location=resolved_map,
+                    weights_only=weights_only,
+                )
+
+        checkpoint = _pl_migrate_checkpoint(
+            checkpoint, checkpoint_path=checkpoint_path
+        )
+        checkpoint.setdefault(cls.CHECKPOINT_HYPER_PARAMS_KEY, {})
+        checkpoint[cls.CHECKPOINT_HYPER_PARAMS_KEY].update(kwargs)
+
+        cls_spec = inspect.getfullargspec(cls.__init__)
+        cls_init_args_name = inspect.signature(cls.__init__).parameters.keys()
+        self_var, args_var, kwargs_var = parse_class_init_keys(cls)
+        drop_names = [n for n in (self_var, args_var, kwargs_var) if n]
+        cls_init_args_name = [n for n in cls_init_args_name if n not in drop_names]
+
+        cls_kwargs_loaded = {}
+        if cls.CHECKPOINT_HYPER_PARAMS_KEY in checkpoint:
+            for old_hparam_key in CHECKPOINT_PAST_HPARAMS_KEYS:
+                cls_kwargs_loaded.update(checkpoint.get(old_hparam_key, {}))
+            cls_kwargs_loaded.update(
+                checkpoint.get(cls.CHECKPOINT_HYPER_PARAMS_KEY, {})
+            )
+            cls_kwargs_loaded = _convert_loaded_hparams(
+                cls_kwargs_loaded, checkpoint.get(cls.CHECKPOINT_HYPER_PARAMS_TYPE)
+            )
+            args_name = checkpoint.get(cls.CHECKPOINT_HYPER_PARAMS_NAME)
+            if args_name and args_name in cls_init_args_name:
+                cls_kwargs_loaded = {args_name: cls_kwargs_loaded}
+
+        cls_kwargs = {}
+        cls_kwargs.update(cls_kwargs_loaded)
+        cls_kwargs.update(kwargs)
+        if "_instantiator" in cls_kwargs:
+            return None
+        if not cls_spec.varkw:
+            cls_kwargs = {
+                k: v for k, v in cls_kwargs.items() if k in cls_init_args_name
+            }
+
+        try:
+            with torch.device("meta"), init.skip_weight_init():
+                model = cls(**cls_kwargs)
+        except (RuntimeError, NotImplementedError):
+            return None
+
+        if (
+            model._strict_loading is not None
+            and strict is not None
+            and strict != model.strict_loading
+        ):
+            raise ValueError(
+                f"You set `.load_from_checkpoint(..., strict={strict!r})` which is in conflict with "
+                f"`{cls.__name__}.strict_loading={model.strict_loading!r}`. Please set the same value for both of them."
+            )
+        effective_strict = model.strict_loading if strict is None else strict
+        if not effective_strict:
+            return None
+
+        if is_overridden("configure_model", model):
+            model.configure_model()
+
+        model.on_load_checkpoint(checkpoint)
+        state_dict = checkpoint.get("state_dict")
+        if not state_dict:
+            return None
+
+        grad_flags = {name: p.requires_grad for name, p in model.named_parameters()}
+        expected_dtypes = {
+            name: t.dtype
+            for name, t in (
+                list(model.named_parameters(remove_duplicate=False))
+                + list(model.named_buffers(remove_duplicate=False))
+            )
+        }
+        cast_state_dict = None
+        for name, target_dtype in expected_dtypes.items():
+            tensor = state_dict.get(name)
+            if isinstance(tensor, torch.Tensor) and tensor.dtype != target_dtype:
+                if cast_state_dict is None:
+                    cast_state_dict = dict(state_dict)
+                cast_state_dict[name] = tensor.to(dtype=target_dtype)
+        model.load_state_dict(
+            cast_state_dict if cast_state_dict is not None else state_dict,
+            strict=True,
+            assign=True,
+        )
+        for name, param in model.named_parameters():
+            flag = grad_flags.get(name)
+            if flag is not None and param.requires_grad != flag:
+                param.requires_grad_(flag)
+
+        if any(p.is_meta for p in model.parameters()) or any(
+            b.is_meta for b in model.buffers()
+        ):
+            return None
+
+        target_device = next(
+            (t for t in state_dict.values() if isinstance(t, torch.Tensor)),
+            torch.tensor(0),
+        ).device
+        return model.to(target_device)
+
+    @classmethod
+    def load_from_checkpoint(
+        cls,
+        checkpoint_path,
+        map_location=None,
+        hparams_file=None,
+        strict: Optional[bool] = None,
+        weights_only: Optional[bool] = None,
+        **kwargs,
+    ):
+        use_fast_init = (strict is not False) and not kwargs.get(
+            "ignore_ckpt_shape_mismatch", False
+        )
+        if use_fast_init:
+            fast_model = cls._try_fast_meta_load(
+                checkpoint_path,
+                map_location=map_location,
+                hparams_file=hparams_file,
+                strict=strict,
+                weights_only=weights_only,
+                **kwargs,
+            )
+            if fast_model is not None:
+                return fast_model
+        if not use_fast_init:
+            return super().load_from_checkpoint(
+                checkpoint_path,
+                map_location=map_location,
+                hparams_file=hparams_file,
+                strict=strict,
+                weights_only=weights_only,
+                **kwargs,
+            )
+        with init.skip_weight_init() as skipped:
+            model = super().load_from_checkpoint(
+                checkpoint_path,
+                map_location=map_location,
+                hparams_file=hparams_file,
+                strict=strict,
+                weights_only=weights_only,
+                **kwargs,
+            )
+        if skipped:
+            loaded_keys = getattr(model, "_last_loaded_state_keys", None)
+            if loaded_keys is not None:
+                loaded_ids = {
+                    id(param)
+                    for name, param in model.named_parameters()
+                    if name in loaded_keys
+                }
+            else:
+                loaded_ids = set()
+            for weight, scale, fan in skipped:
+                if id(weight) not in loaded_ids:
+                    init.trunc_normal_init_(weight, scale=scale, fan=fan)
+        return model
 
     def on_before_optimizer_step(self, optimizer):
         for name, param in self.named_parameters():
@@ -514,6 +800,7 @@ class Boltz(LightningModule):
         return_z_feats: bool = False,
         step_scale: Optional[float] = None,
         noise_scale: Optional[float] = None,
+        save_traj: bool = True,
     ) -> Dict[str, Tensor]:
         dict_out = {}
         if self.inference_logging:
@@ -523,13 +810,15 @@ class Boltz(LightningModule):
         ):
             if self.inverse_fold:
                 if self.enable_if_input_embedder:
-                    s_inputs = self.input_embedder(feats)
+                    s_inputs = self.input_embedder(
+                        feats, use_kernels=self.use_kernels
+                    )
                     feats["s_inputs"] = s_inputs
                 edge_idx, valid_mask, s, z = self.inverse_folding_encoder(feats)
                 # Remove s_inputs from feats dictionary
                 feats.pop("s_inputs", None)
             else:
-                s_inputs = self.input_embedder(feats)
+                s_inputs = self.input_embedder(feats, use_kernels=self.use_kernels)
 
                 # Initialize the sequence embeddings
                 s_init = self.s_init(s_inputs)
@@ -555,6 +844,24 @@ class Boltz(LightningModule):
                 pair_mask = mask[:, :, None] * mask[:, None, :]
 
             if not self.inverse_fold:
+                hoist_recycles = not self.training and not torch.is_grad_enabled()
+                precomputed_td = (
+                    self.token_distance_module.precompute_distance_features(
+                        feats, relative_position_encoding
+                    )
+                    if (hoist_recycles and self.use_token_distances)
+                    else None
+                )
+                precomputed_tmpl = (
+                    self.template_module.precompute_template_features(feats, pair_mask)
+                    if (hoist_recycles and self.use_templates)
+                    else None
+                )
+                precomputed_msa = (
+                    self.msa_module.precompute_msa_features(s_inputs, feats)
+                    if hoist_recycles
+                    else None
+                )
                 for i in range(recycling_steps + 1):
                     with torch.set_grad_enabled(
                         (
@@ -578,18 +885,32 @@ class Boltz(LightningModule):
                         # Compute pairwise stack
                         if self.use_token_distances:
                             z = z + self.token_distance_module(
-                                z, feats, pair_mask, relative_position_encoding
+                                z,
+                                feats,
+                                pair_mask,
+                                relative_position_encoding,
+                                use_kernels=self.use_kernels,
+                                precomputed_a_ij=precomputed_td,
                             )
 
                         # Compute pairwise stack
                         if self.use_templates:
-                            z = z + self.template_module(
-                                z, feats, pair_mask, use_kernels=self.use_kernels
-                            )
+                            if precomputed_tmpl is None or not precomputed_tmpl["empty"]:
+                                z = z + self.template_module(
+                                    z,
+                                    feats,
+                                    pair_mask,
+                                    use_kernels=self.use_kernels,
+                                    precomputed=precomputed_tmpl,
+                                )
 
                         if not self.inverse_fold:
                             z = z + self.msa_module(
-                                z, s_inputs, feats, use_kernels=self.use_kernels
+                                z,
+                                s_inputs,
+                                feats,
+                                use_kernels=self.use_kernels,
+                                precomputed=precomputed_msa,
                             )
 
                         s, z = self.pairformer_module(
@@ -607,6 +928,8 @@ class Boltz(LightningModule):
             if not self.inverse_fold:
                 if self.checkpoint_diffusion_conditioning:
                     # TODO decide whether this should be with bf16 or not
+                    from functools import partial
+
                     (
                         q,
                         c,
@@ -615,7 +938,10 @@ class Boltz(LightningModule):
                         atom_dec_bias,
                         token_trans_bias,
                     ) = torch.utils.checkpoint.checkpoint(
-                        self.diffusion_conditioning,
+                        partial(
+                            self.diffusion_conditioning,
+                            use_kernels=self.use_kernels,
+                        ),
                         s,
                         z,
                         relative_position_encoding,
@@ -634,6 +960,7 @@ class Boltz(LightningModule):
                         z_trunk=z,
                         relative_position_encoding=relative_position_encoding,
                         feats=feats,
+                        use_kernels=self.use_kernels,
                     )
                 diffusion_conditioning = {
                     "q": q,
@@ -668,6 +995,8 @@ class Boltz(LightningModule):
                             step_scale=step_scale,
                             noise_scale=noise_scale,
                             inference_logging=self.inference_logging,
+                            use_kernels=self.use_kernels,
+                            save_traj=save_traj,
                         )
                     else:
                         struct_out = self.structure_module.sample(
@@ -767,7 +1096,9 @@ class Boltz(LightningModule):
             coords_affinity = dict_out["sample_atom_coords"].detach()[best_idx][
                 None, None
             ]
-            s_inputs = self.input_embedder(feats, affinity=True)
+            s_inputs = self.input_embedder(
+                feats, affinity=True, use_kernels=self.use_kernels
+            )
 
             with torch.autocast("cuda", enabled=False):
                 if self.affinity_ensemble:
@@ -1219,60 +1550,54 @@ class Boltz(LightningModule):
             print(f"WARNING: Skipping batch. Skip was set true for {sample_id}")
             return {"skip": True}
 
-        # Checkpoint switching logic
-        if self.checkpoints and self.next_switch_point is not None:
-            if self.inference_counter == self.next_switch_point:
-                self.current_checkpoint_index += 1
-                if 0 <= self.current_checkpoint_index < len(self.checkpoint_paths):
-                    checkpoint_path = self.checkpoint_paths[
-                        self.current_checkpoint_index
-                    ]
-                    self.load_checkpoint_weights(checkpoint_path)
-                    print(f"Switched checkpoint.")
-                if self.current_checkpoint_index + 1 < len(self.switch_points):
-                    self.next_switch_point = self.switch_points[
-                        self.current_checkpoint_index + 1
-                    ]
-                else:
-                    self.next_switch_point = None
+        sample_pos = _schedule_position(self, batch_idx)
+
+        # Checkpoint switching logic (uses global sample ordinal so multi-GPU DDP
+        # ranks switch checkpoints at the same global fractions as single-GPU runs).
+        if self.checkpoints and getattr(self, "switch_points", None):
+            target_stage = bisect.bisect_right(self.switch_points, sample_pos)
+            target_ckpt_idx = min(target_stage - 1, len(self.checkpoint_paths) - 1)
+            if target_ckpt_idx > self.current_checkpoint_index:
+                checkpoint_path = self.checkpoint_paths[target_ckpt_idx]
+                self.load_checkpoint_weights(checkpoint_path)
+                self.current_checkpoint_index = target_ckpt_idx
+                print("Switched checkpoint.")
+                next_stage = self.current_checkpoint_index + 1
+                self.next_switch_point = (
+                    self.switch_points[next_stage]
+                    if next_stage < len(self.switch_points)
+                    else None
+                )
 
         # Temperature switching logic
-        if self.step_scale_schedule and self.next_step_scale_switch_point is not None:
-            if self.inference_counter == self.next_step_scale_switch_point:
-                self.current_step_scale_index += 1
-                if self.current_step_scale_index < len(self.step_scale_values):
-                    self.current_step_scale = self.step_scale_values[
-                        self.current_step_scale_index
-                    ]
-                    if self.current_step_scale_index + 1 < len(
-                        self.step_scale_switch_points
-                    ):
-                        self.next_step_scale_switch_point = (
-                            self.step_scale_switch_points[
-                                self.current_step_scale_index + 1
-                            ]
-                        )
-                    else:
-                        self.next_step_scale_switch_point = None
+        if self.step_scale_schedule and getattr(self, "step_scale_switch_points", None):
+            target_idx = min(
+                bisect.bisect_right(self.step_scale_switch_points, sample_pos),
+                len(self.step_scale_values) - 1,
+            )
+            if target_idx != self.current_step_scale_index:
+                self.current_step_scale_index = target_idx
+                self.current_step_scale = self.step_scale_values[target_idx]
+                self.next_step_scale_switch_point = (
+                    self.step_scale_switch_points[target_idx]
+                    if target_idx < len(self.step_scale_switch_points)
+                    else None
+                )
                 print(f"Switched step_scale to {self.current_step_scale}")
 
-        if self.noise_scale_schedule and self.next_noise_scale_switch_point is not None:
-            if self.inference_counter == self.next_noise_scale_switch_point:
-                self.current_noise_scale_index += 1
-                if self.current_noise_scale_index < len(self.noise_scale_values):
-                    self.current_noise_scale = self.noise_scale_values[
-                        self.current_noise_scale_index
-                    ]
-                    if self.current_noise_scale_index + 1 < len(
-                        self.noise_scale_switch_points
-                    ):
-                        self.next_noise_scale_switch_point = (
-                            self.noise_scale_switch_points[
-                                self.current_noise_scale_index + 1
-                            ]
-                        )
-                    else:
-                        self.next_noise_scale_switch_point = None
+        if self.noise_scale_schedule and getattr(self, "noise_scale_switch_points", None):
+            target_idx = min(
+                bisect.bisect_right(self.noise_scale_switch_points, sample_pos),
+                len(self.noise_scale_values) - 1,
+            )
+            if target_idx != self.current_noise_scale_index:
+                self.current_noise_scale_index = target_idx
+                self.current_noise_scale = self.noise_scale_values[target_idx]
+                self.next_noise_scale_switch_point = (
+                    self.noise_scale_switch_points[target_idx]
+                    if target_idx < len(self.noise_scale_switch_points)
+                    else None
+                )
                 print(f"Switched noise_scale to {self.current_noise_scale}")
 
         step_scale = getattr(self, "current_step_scale", None)
@@ -1280,12 +1605,24 @@ class Boltz(LightningModule):
 
         try:
             feat_masked = self.masker(batch)
+            keys_out = self.predict_args.get("keys_dict_out") or ()
+            if "coords_traj" in keys_out or "x0_coords_traj" in keys_out:
+                save_traj = True
+            elif "save_traj" in self.predict_args:
+                save_traj = bool(self.predict_args["save_traj"])
+            else:
+                callbacks = getattr(getattr(self, "_trainer", None), "callbacks", ()) or ()
+                save_traj = any(
+                    getattr(cb, "save_traj", False)
+                    or getattr(cb, "save_x0_traj", False)
+                    for cb in callbacks
+                )
             out = self(
                 feat_masked,
                 recycling_steps=self.predict_args["recycling_steps"],
                 num_sampling_steps=self.predict_args["sampling_steps"],
                 diffusion_samples=self.predict_args["diffusion_samples"],
-                run_confidence_sequentially=True,
+                run_confidence_sequentially=False,
                 step_scale=step_scale,
                 noise_scale=noise_scale,
                 return_z_feats=(
@@ -1293,6 +1630,7 @@ class Boltz(LightningModule):
                     if "return_z_feats" in self.predict_args
                     else False
                 ),
+                save_traj=save_traj,
             )
             pred_dict = {"exception": False}
             pred_dict.update(feat_masked)
@@ -1321,8 +1659,8 @@ class Boltz(LightningModule):
 
             pred_dict["coords"] = out["sample_atom_coords"]
             if not self.inverse_fold:
-                pred_dict["coords_traj"] = out["coords_traj"]
-                pred_dict["x0_coords_traj"] = out["x0_coords_traj"]
+                pred_dict["coords_traj"] = out.get("coords_traj", [])
+                pred_dict["x0_coords_traj"] = out.get("x0_coords_traj", [])
             if self.confidence_prediction:
                 # pred_dict["confidence"] = out.get("ablation_confidence", None)
                 pred_dict["pde"] = out["pde"]
@@ -1520,12 +1858,10 @@ class Boltz(LightningModule):
                 self.training_args.weight_decay
             )
 
-        loaded = {
-            k.replace(".token_transformer_layers.0.", ".token_transformer."): v
-            for k, v in checkpoint["state_dict"].items()
-        }
-
-        checkpoint["state_dict"] = loaded
+        checkpoint["state_dict"] = self._remap_legacy_state_dict_keys(
+            checkpoint["state_dict"]
+        )
+        skipped_mismatch_keys = set()
 
         # Ignore keys with different shapes
         if self.ignore_ckpt_shape_mismatch:
@@ -1541,13 +1877,19 @@ class Boltz(LightningModule):
                             f"loaded shape: {state_dict[k].shape}"
                         )
                         state_dict[k] = model_state_dict[k]
+                        skipped_mismatch_keys.add(k)
                         is_changed = True
                 else:
                     print(f"Dropping parameter {k}")
+                    skipped_mismatch_keys.add(k)
                     is_changed = True
 
             if is_changed:
                 checkpoint.pop("optimizer_states", None)
+
+        self._last_loaded_state_keys = (
+            set(checkpoint["state_dict"].keys()) - skipped_mismatch_keys
+        )
 
     def configure_callbacks(self) -> List[Callback]:
         """Configure model callbacks.

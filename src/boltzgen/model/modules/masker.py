@@ -43,10 +43,14 @@ class BoltzMasker(Module):
             ]
 
             clone = {
-                k: v.clone()
+                k: v
                 for k, v in feats.items()
                 if (k not in skip_keys) and isinstance(v, torch.Tensor)
             }
+            if self.training:
+                for mutable_key in ("coords", "disto_target"):
+                    if mutable_key in clone:
+                        clone[mutable_key] = clone[mutable_key].clone()
 
             device = clone["token_index"].device
             token_pad_mask = clone["token_pad_mask"].bool()
@@ -58,7 +62,7 @@ class BoltzMasker(Module):
                 torch.bmm(
                     clone["atom_to_token"].float(), design_mask.float().unsqueeze(-1)
                 )
-                .squeeze()
+                .squeeze(-1)
                 .bool()
             )
             atom_mask = atom_pad_mask & atom_design_mask
@@ -167,6 +171,7 @@ class BoltzMasker(Module):
                 new["msa"][:, 1:],
             )
 
+            new["msa_mask"] = clone["msa_mask"].clone()
             mask_val = torch.zeros_like(clone["msa_mask"][:, 1:])
             new["msa_mask"][:, 1:] = torch.where(
                 clone["target_msa_mask"][:, None, :].bool(),

@@ -28,16 +28,57 @@ from boltzgen.data.write.pdb import to_pdb
 from boltzgen.model.loss.diffusion import weighted_rigid_align
 from boltzgen.model.modules.masker import BoltzMasker
 
+_DEFAULT_BOLTZ_MASKER = BoltzMasker
+
+
+
+def _mask_design_sidechain_atom_feats(
+    batch: Dict[str, Tensor],
+) -> tuple[Tensor, Tensor]:
+    """Compute masked ref_element and ref_atom_name_chars without cloning the whole batch."""
+    atom_pad_mask = batch["atom_pad_mask"].bool()
+    design_mask = batch["design_mask"].bool()
+    atom_design_mask = (
+        torch.bmm(
+            batch["atom_to_token"].float(), design_mask.float().unsqueeze(-1)
+        )
+        .squeeze(-1)
+        .bool()
+    )
+    atom_mask = atom_pad_mask & atom_design_mask & ~batch["backbone_mask"].bool()
+    device = batch["ref_element"].device
+    mask_element = torch.nn.functional.one_hot(
+        torch.full(
+            batch["ref_element"].shape[:-1],
+            const.mask_element_id,
+            dtype=torch.long,
+            device=device,
+        ),
+        const.num_elements,
+    )
+    ref_element = torch.where(atom_mask[:, :, None], mask_element, batch["ref_element"])
+    ref_atom_name_chars = torch.where(
+        atom_mask[:, :, None, None],
+        batch["masked_ref_atom_name_chars"],
+        batch["ref_atom_name_chars"],
+    )
+    return ref_element, ref_atom_name_chars
+
 
 def _existing_output_alias(
-    output_dir: Path, source_stem: str, sample_index: int, file_suffix: str
+    output_dir: Path,
+    source_stem: str,
+    sample_index: int,
+    file_suffix: str,
+    output_stems: set[str] | None = None,
 ) -> tuple[str | None, bool]:
     """Find an output using this sample index despite changed zero padding."""
-    output_stems = {
-        path.stem
-        for path in output_dir.iterdir()
-        if path.is_file() and path.suffix.lower() in {".cif", ".npz"}
-    }
+    if output_stems is None:
+        output_stems = {
+            path.stem
+            for path in output_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in {".cif", ".npz"}
+        }
     matches = []
     for output_stem in output_stems:
         normalized_stem = output_stem
@@ -160,7 +201,13 @@ class FoldingWriter(BasePredictionWriter):
             # a batch axis and are shared by all samples of this input.
             if k in ("coords", "plddt"):
                 prediction_out[k] = prediction[k][best_idx]
-            elif k in ("exception", "skip", "token_level_confidence"):
+            elif k in (
+                "exception",
+                "skip",
+                "token_level_confidence",
+                "coords_traj",
+                "x0_coords_traj",
+            ):
                 continue
             else:
                 prediction_out[k] = prediction[k][0]
@@ -291,6 +338,7 @@ class DesignWriter(BasePredictionWriter):
         self.inverse_fold = inverse_fold
         self.backbone_only = backbone_only
         self.used_stems = set()
+        self._written_extra_mols: dict[str, tuple] = {}
         self.init_outdir(output_dir)
 
     def init_outdir(self, outdir):
@@ -313,18 +361,50 @@ class DesignWriter(BasePredictionWriter):
             return
         n_samples, _, _ = prediction["coords"].shape
 
-        # TODO: remove this which is only here for temporary backward compatibility
-        masker = BoltzMasker(mask=True, mask_backbone=False)
-        feat_masked = masker(batch)
-        prediction["ref_element"] = feat_masked["ref_element"]
-        prediction["ref_atom_name_chars"] = feat_masked["ref_atom_name_chars"]
+        # Mask designed sidechain atom identities without cloning the full batch.
+        if BoltzMasker is _DEFAULT_BOLTZ_MASKER:
+            ref_element, ref_atom_name_chars = _mask_design_sidechain_atom_feats(batch)
+            prediction["ref_element"] = ref_element
+            prediction["ref_atom_name_chars"] = ref_atom_name_chars
+        else:
+            feat_masked = BoltzMasker(mask=True, mask_backbone=False)(batch)
+            prediction["ref_element"] = feat_masked["ref_element"]
+            prediction["ref_atom_name_chars"] = feat_masked["ref_atom_name_chars"]
         """Write the predictions to disk."""
-        # Check for extra molecules
+        # Check for extra molecules (atomic write; skip only if exact file stat & bytes still match)
         if batch["extra_mols"] is not None:
             extra_mols = batch["extra_mols"][0]
             for k, v in extra_mols.items():
-                with open(self.mol_dir / f"{k}.pkl", "wb") as f:
-                    pickle.dump(v, f)
+                mol_path = self.mol_dir / f"{k}.pkl"
+                mol_bytes = pickle.dumps(v)
+                prev = self._written_extra_mols.get(k)
+                if prev is not None and prev[0] == mol_bytes:
+                    try:
+                        st = mol_path.stat()
+                        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == prev[1]:
+                            continue
+                    except OSError:
+                        pass
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        dir=self.mol_dir,
+                        prefix=f".{mol_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as f:
+                        tmp_path = Path(f.name)
+                        f.write(mol_bytes)
+                    os.replace(tmp_path, mol_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                st = mol_path.stat()
+                self._written_extra_mols[k] = (
+                    mol_bytes,
+                    (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns),
+                )
 
         # write samples to disk
         datamodule = getattr(trainer, "datamodule", None)
@@ -334,6 +414,14 @@ class DesignWriter(BasePredictionWriter):
             and getattr(datamodule, "skip_existing", False)
             and getattr(datamodule, "skip_existing_kind", None) == "inverse_fold"
         )
+        cached_output_stems = None
+        if not resume_inverse_fold and getattr(cfg, "skip_existing", False) and sample_id is None:
+            output_dir = Path(self.outdir)
+            cached_output_stems = {
+                path.stem
+                for path in output_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in {".cif", ".npz"}
+            }
         for n in range(n_samples):
             if sample_id is not None:
                 file_name = f"{sample_id}_{n}{self.file_suffix}"
@@ -368,7 +456,11 @@ class DesignWriter(BasePredictionWriter):
                 output_dir = Path(self.outdir)
                 if sample_id is None:
                     alias, complete = _existing_output_alias(
-                        output_dir, stem, global_idx, self.file_suffix
+                        output_dir,
+                        stem,
+                        global_idx,
+                        self.file_suffix,
+                        output_stems=cached_output_stems,
                     )
                     if complete:
                         continue
@@ -377,6 +469,8 @@ class DesignWriter(BasePredictionWriter):
                         native_path = f"{self.outdir}/{file_name}_native.cif"
                         gen_path = f"{self.outdir}/{file_name}.cif"
                         metadata_path = f"{self.outdir}/{file_name}.npz"
+                    if cached_output_stems is not None:
+                        cached_output_stems.add(file_name)
                 elif Path(gen_path).is_file() and Path(metadata_path).is_file():
                     continue
             # NPZ is the completion marker for the CIF/metadata pair.
@@ -429,7 +523,7 @@ class DesignWriter(BasePredictionWriter):
 
             try:
                 structure, _, _ = Structure.from_feat(sample)
-                str_native, _, _ = Structure.from_feat(native)
+                str_native = Structure.from_feat(native)[0] if self.write_native else None
 
                 # design mask bfactor
                 design_mask = batch["design_mask"][0].float()
@@ -438,7 +532,7 @@ class DesignWriter(BasePredictionWriter):
                 )
                 design_mask = native["design_mask"].float()
 
-                atom_design_mask = atom_design_mask.squeeze().bool()
+                atom_design_mask = atom_design_mask.squeeze(-1).bool()
                 bfactor = atom_design_mask * 100
 
                 # binding type bfactor
@@ -447,12 +541,18 @@ class DesignWriter(BasePredictionWriter):
                     sample["atom_to_token"].float() @ binding_type.unsqueeze(-1).float()
                 )
 
-                atom_binding_type = atom_binding_type.squeeze().int()
+                atom_binding_type = atom_binding_type.squeeze(-1).int()
                 bfactor[atom_binding_type == const.binding_type_ids["BINDING"]] = 60
 
-                bfactor = atom_design_mask[sample["atom_pad_mask"].bool()].float()
-                str_native.atoms["bfactor"] = bfactor.cpu().numpy()
-                structure.atoms["bfactor"] = bfactor.cpu().numpy()
+                bfactor_np = (
+                    atom_design_mask[sample["atom_pad_mask"].bool()]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+                if str_native is not None:
+                    str_native.atoms["bfactor"] = bfactor_np
+                structure.atoms["bfactor"] = bfactor_np
 
                 # Add dummy (0-coord) design side chains if inverse fold
                 if self.inverse_fold:

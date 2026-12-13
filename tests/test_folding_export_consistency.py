@@ -498,3 +498,37 @@ def test_status_only_predictions_do_not_write_files(
     assert writer.failed == int(flag == "exception")
     assert list(writer.outdir.iterdir()) == []
     assert list(tmp_path.rglob("*.cif")) == []
+
+
+def test_folding_writer_handles_empty_trajectory_lists(tmp_path: Path) -> None:
+    """FoldingWriter must succeed when save_traj=False yields empty traj lists."""
+    batch = collate([_features(padded=True, missing_atom=False, ligand=False)])
+    output = _forward_output(batch, 2)
+    output["coords_traj"] = []
+    output["x0_coords_traj"] = []
+    output["design_to_target_iptm"][1] = 0.9
+    output["design_ptm"][1] = 0.8
+
+    writer = FoldingWriter(str(tmp_path))
+    task = Predict(
+        data=None,
+        writer=writer,
+        checkpoint="unused.ckpt",
+        output=str(tmp_path),
+        name="folding",
+        recycling_steps=0,
+        sampling_steps=2,
+        diffusion_samples=2,
+    )
+    assert task.predict_args["save_traj"] is False
+    boundary = _InferenceBoundary(output, 2, mask=False)
+    boundary.predict_args = task.predict_args
+    prediction = Boltz.predict_step(boundary, batch)
+    assert prediction["coords_traj"] == []
+    assert prediction["x0_coords_traj"] == []
+
+    writer.write_on_batch_end(prediction=prediction, batch=batch)
+    with np.load(writer.outdir / "contract.npz") as archive:
+        selected = get_best_folding_sample(archive)
+    np.testing.assert_array_equal(selected["coords"], output["sample_atom_coords"][1])
+    assert (writer.refold_cif_dir / "contract.cif").is_file()

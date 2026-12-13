@@ -20,6 +20,10 @@ from boltzgen.model.layers.triangular_attention.attention import (
 )
 
 
+def _invalidate_pairformer_graph_hook(module, _incompatible) -> None:
+    module.invalidate_graph_cache()
+
+
 class PairformerModule(nn.Module):
     """Pairformer module."""
 
@@ -56,6 +60,53 @@ class PairformerModule(nn.Module):
                     post_layer_norm,
                 ),
             )
+        self._graph_cache = {}
+        self._graph_order = []
+        self._shape_hits = {}
+        self._capture_stream = None
+        self._graph_disabled = False
+        self.register_load_state_dict_post_hook(_invalidate_pairformer_graph_hook)
+
+    def invalidate_graph_cache(self) -> None:
+        self._graph_cache.clear()
+        self._graph_order.clear()
+        self._shape_hits.clear()
+
+    def train(self, mode: bool = True):
+        if mode:
+            self.invalidate_graph_cache()
+        return super().train(mode)
+
+    def _apply(self, fn, recurse: bool = True):
+        self.invalidate_graph_cache()
+        return super()._apply(fn, recurse=recurse)
+
+    def _run_layers(
+        self,
+        s: Tensor,
+        z: Tensor,
+        mask: Tensor,
+        pair_mask: Tensor,
+        chunk_size_tri_attn: int | None,
+        use_kernels: bool,
+    ) -> Tuple[Tensor, Tensor]:
+        for layer in self.layers:
+            if self.activation_checkpointing:
+                s, z = torch.utils.checkpoint.checkpoint(
+                    layer,
+                    s,
+                    z,
+                    mask,
+                    pair_mask,
+                    chunk_size_tri_attn,
+                    use_kernels=use_kernels,
+                    use_reentrant=False,
+                )
+            else:
+                s, z = layer(
+                    s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels=use_kernels
+                )
+        return s, z
 
     def forward(
         self,
@@ -74,23 +125,127 @@ class PairformerModule(nn.Module):
         else:
             chunk_size_tri_attn = None
 
-        for layer in self.layers:
-            if self.activation_checkpointing:
-                s, z = torch.utils.checkpoint.checkpoint(
-                    layer,
-                    s,
-                    z,
-                    mask,
-                    pair_mask,
-                    chunk_size_tri_attn,
-                    use_kernels=use_kernels,
-                    use_reentrant=False,
-                )
+        # Capture launch-bound Pairformer stacks (N <= 512) in a bounded-LRU CUDA graph.
+        can_graph = (
+            not self.training
+            and not torch.is_grad_enabled()
+            and use_kernels
+            and not self.activation_checkpointing
+            and not self._graph_disabled
+            and s.is_cuda
+            and z.is_cuda
+            and z.shape[0] == 1
+            and 1 <= z.shape[1] <= 512
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+        )
+        if can_graph:
+            from boltzgen.model.kernels import supports_triton_cuda
+
+            can_graph = supports_triton_cuda(s.device, min_cc=8)
+
+        if can_graph:
+            ac_on = torch.is_autocast_enabled("cuda")
+            ac_dt = torch.get_autocast_dtype("cuda") if ac_on else None
+            key = (
+                tuple(s.shape),
+                s.dtype,
+                tuple(z.shape),
+                z.dtype,
+                tuple(mask.shape),
+                mask.dtype,
+                tuple(pair_mask.shape),
+                pair_mask.dtype,
+                ac_on,
+                ac_dt,
+                s.device,
+            )
+            entry = self._graph_cache.get(key)
+            if entry is None:
+                hits = self._shape_hits.get(key, 0) + 1
+                self._shape_hits[key] = hits
+                # Only pay graph capture overhead once a shape repeats across
+                # multiple designs (> 4 calls with default recycling_steps=3).
+                if hits < 5:
+                    return self._run_layers(
+                        s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+                    )
+                # Evict oldest graphs (keep at most 2 shapes resident).
+                while len(self._graph_order) >= 2:
+                    old_key = self._graph_order.pop(0)
+                    self._graph_cache.pop(old_key, None)
+                stream = self._capture_stream
+                if stream is None or stream.device != s.device:
+                    stream = torch.cuda.Stream(device=s.device)
+                    self._capture_stream = stream
+                capture_oom = False
+                capture_failed = False
+                s_in = z_in = m_in = pm_in = g = s_out = z_out = None
+                try:
+                    s_in = s.contiguous().clone()
+                    z_in = z.contiguous().clone()
+                    m_in = mask.contiguous().clone()
+                    pm_in = pair_mask.contiguous().clone()
+                    stream.wait_stream(torch.cuda.current_stream(s.device))
+                    with torch.cuda.stream(stream), torch.autocast(
+                        "cuda",
+                        enabled=ac_on,
+                        dtype=ac_dt if ac_dt is not None else torch.bfloat16,
+                        cache_enabled=False,
+                    ):
+                        # Warm up kernels/cuBLAS on capture stream before capture.
+                        self._run_layers(
+                            s_in, z_in, m_in, pm_in, chunk_size_tri_attn, use_kernels
+                        )
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=stream):
+                            s_out, z_out = self._run_layers(
+                                s_in,
+                                z_in,
+                                m_in,
+                                pm_in,
+                                chunk_size_tri_attn,
+                                use_kernels,
+                            )
+                    entry = (g, s_in, z_in, m_in, pm_in, s_out, z_out)
+                    self._graph_cache[key] = entry
+                    self._graph_order.append(key)
+                except torch.cuda.OutOfMemoryError:
+                    capture_oom = True
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower():
+                        capture_oom = True
+                    else:
+                        capture_failed = True
+                finally:
+                    torch.cuda.current_stream(s.device).wait_stream(stream)
+                    if capture_oom or capture_failed:
+                        del s_in, z_in, m_in, pm_in, g, s_out, z_out
+                if capture_oom:
+                    self.invalidate_graph_cache()
+                    self._graph_disabled = True
+                    torch.cuda.empty_cache()
+                    return self._run_layers(
+                        s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+                    )
+                if capture_failed:
+                    self._graph_disabled = True
+                    return self._run_layers(
+                        s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+                    )
             else:
-                s, z = layer(
-                    s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels=use_kernels
-                )
-        return s, z
+                if key in self._graph_order:
+                    self._graph_order.remove(key)
+                self._graph_order.append(key)
+            g, s_in, z_in, m_in, pm_in, s_out, z_out = entry
+            s_in.copy_(s)
+            z_in.copy_(z)
+            m_in.copy_(mask)
+            pm_in.copy_(pair_mask)
+            g.replay()
+            return s_out.clone(), z_out.clone()
+
+        return self._run_layers(s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels)
 
 
 class PairformerLayer(nn.Module):
@@ -145,31 +300,51 @@ class PairformerLayer(nn.Module):
         use_cuequiv_attn: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         # Compute pairwise stack
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_mul_out(
-            z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-        )
+        if self.training:
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_mul_out(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_mul_in(
-            z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_mul_in(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_att_start(
-            z,
-            mask=pair_mask,
-            chunk_size=chunk_size_tri_attn,
-            use_kernels=use_cuequiv_attn or use_kernels,
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_att_start(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training, columnwise=True)
-        z = z + dropout * self.tri_att_end(
-            z,
-            mask=pair_mask,
-            chunk_size=chunk_size_tri_attn,
-            use_kernels=use_cuequiv_attn or use_kernels,
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training, columnwise=True)
+            z = z + dropout * self.tri_att_end(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
+        else:
+            z = z + self.tri_mul_out(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
+            z = z + self.tri_mul_in(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
+            z = z + self.tri_att_start(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
+            z = z + self.tri_att_end(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
 
         z = z + self.transition_z(z)
 
@@ -177,7 +352,11 @@ class PairformerLayer(nn.Module):
         with torch.autocast("cuda", enabled=False):
             s_normed = self.pre_norm_s(s.float())
             s = s.float() + self.attention(
-                s=s_normed, z=z.float(), mask=mask.float(), k_in=s_normed
+                s=s_normed,
+                z=z,
+                mask=mask.float(),
+                k_in=s_normed,
+                use_kernels=use_kernels,
             )
             s = s + self.transition_s(s)
             s = self.s_post_norm(s)
@@ -290,31 +469,51 @@ class PairformerNoSeqLayer(nn.Module):
         use_cuequiv_attn: bool = False,
     ) -> Tensor:
         # Compute pairwise stack
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_mul_out(
-            z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-        )
+        if self.training:
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_mul_out(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_mul_in(
-            z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_mul_in(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training)
-        z = z + dropout * self.tri_att_start(
-            z,
-            mask=pair_mask,
-            chunk_size=chunk_size_tri_attn,
-            use_kernels=use_cuequiv_attn or use_kernels,
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training)
+            z = z + dropout * self.tri_att_start(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
 
-        dropout = get_dropout_mask(self.dropout, z, self.training, columnwise=True)
-        z = z + dropout * self.tri_att_end(
-            z,
-            mask=pair_mask,
-            chunk_size=chunk_size_tri_attn,
-            use_kernels=use_cuequiv_attn or use_kernels,
-        )
+            dropout = get_dropout_mask(self.dropout, z, self.training, columnwise=True)
+            z = z + dropout * self.tri_att_end(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
+        else:
+            z = z + self.tri_mul_out(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
+            z = z + self.tri_mul_in(
+                z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
+            )
+            z = z + self.tri_att_start(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
+            z = z + self.tri_att_end(
+                z,
+                mask=pair_mask,
+                chunk_size=chunk_size_tri_attn,
+                use_kernels=use_cuequiv_attn or use_kernels,
+            )
 
         z = z + self.transition_z(z)
         return z
