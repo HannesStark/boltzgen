@@ -198,42 +198,78 @@ class RefoldingValidator(design.DesignValidator):
         # Set design directory
         self.set_design_dir(design_dir)
 
-        # Perform refolding
-        start = time.time()
-        samples = []
+        # Perform refolding independently per sample so FoldingWriter and
+        # Analyze operate on each sample's own ID and coordinates.
+        self.init_affinity_model(model, logname)
+        if logname == "val_ligand" and self.ligand_plip:
+            self.analyze_task.noncovalents_original = True
+
         for n in range(n_samples):
+            start = time.time()
             id_n = batch["id"][n] if n < len(batch["id"]) else batch["id"][0]
             dm_n = (
                 feat_masked["design_mask"][n]
                 if n < feat_masked["design_mask"].shape[0]
                 else feat_masked["design_mask"][0]
             )
-            cif_path = (
-                Path(self.design_dir)
-                / f"sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{id_n}.cif"
+            sample_id = (
+                f"sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{id_n}"
             )
-            samples.append(
-                self.analyze_task.data.predict_set.get_feat(
-                    cif_path,
-                    design_mask=dm_n.cpu().numpy(),
+            cif_path = Path(self.design_dir) / f"{sample_id}.cif"
+            sample = self.analyze_task.data.predict_set.get_feat(
+                cif_path,
+                design_mask=dm_n.cpu().numpy(),
+            )
+            batch_gen = collate([sample])
+            self.analyze_task.data.transfer_batch_to_device(
+                batch_gen, device=model.device, dataloader_idx=None
+            )
+            model.log(
+                f"{logname}/loading_data_for_folding_dur",
+                time.time() - start,
+                sync_dist=True,
+            )
+
+            start = time.time()
+            refolded = self.folding_model.predict_step(batch_gen, batch_idx=batch_idx)
+            # Failed/skipped predict_step results contain a scalar status only.
+            # Let the writer count failures, then avoid analyzing missing outputs.
+            if refolded.get("exception") is True or refolded.get("skip") is True:
+                self.writer.write_on_batch_end(
+                    trainer=None,
+                    pl_module=None,
+                    prediction=refolded,
+                    batch=batch_gen,
+                    batch_indices=None,
+                    batch_idx=batch_idx,
+                    dataloader_idx=None,
                 )
-            )
+                continue
 
-        batch_gen = collate(samples)
-        self.analyze_task.data.transfer_batch_to_device(
-            batch_gen, device=model.device, dataloader_idx=None
-        )
-        model.log(
-            f"{logname}/loading_data_for_folding_dur",
-            time.time() - start,
-            sync_dist=True,
-        )
+            # Affinity prediction
+            if self.affinity_model is not None:
+                start_aff = time.time()
+                aff_pred = self.affinity_model.predict_step(
+                    batch_gen, batch_idx=batch_idx
+                )
 
-        start = time.time()
-        refolded = self.folding_model.predict_step(batch_gen, batch_idx=batch_idx)
-        # Failed/skipped predict_step results contain a scalar status only.
-        # Let the writer count failures, then avoid analyzing missing outputs.
-        if refolded.get("exception") is True or refolded.get("skip") is True:
+                for k, v in aff_pred.items():
+                    if k not in ("exception", "skip") and k not in refolded:
+                        refolded[k] = v
+
+                self.aff_writer.write_on_batch_end(
+                    trainer=None,
+                    pl_module=None,
+                    prediction=aff_pred,
+                    batch=batch_gen,
+                    batch_indices=None,
+                    batch_idx=batch_idx,
+                    dataloader_idx=None,
+                )
+                model.log(
+                    f"{logname}/affinity_dur", time.time() - start_aff, sync_dist=True
+                )
+
             self.writer.write_on_batch_end(
                 trainer=None,
                 pl_module=None,
@@ -243,74 +279,39 @@ class RefoldingValidator(design.DesignValidator):
                 batch_idx=batch_idx,
                 dataloader_idx=None,
             )
-            return
 
-        # Affinity prediction
-        self.init_affinity_model(model, logname)
-        if self.affinity_model is not None:
-            start_aff = time.time()
-            aff_pred = self.affinity_model.predict_step(batch_gen, batch_idx=batch_idx)
+            model.log(f"{logname}/folding_dur", time.time() - start, sync_dist=True)
 
-            for k, v in aff_pred.items():
-                if k not in ("exception", "skip") and k not in refolded:
-                    refolded[k] = v
-
-            self.aff_writer.write_on_batch_end(
-                trainer=None,
-                pl_module=None,
-                prediction=aff_pred,
-                batch=batch_gen,
-                batch_indices=None,
-                batch_idx=batch_idx,
-                dataloader_idx=None,
-            )
-            model.log(
-                f"{logname}/affinity_dur", time.time() - start_aff, sync_dist=True
+            analyzed_sample_id = self.analyze_task.compute_metrics(
+                sample_id=sample_id,
+                suffix=Path(f"rank{model.trainer.global_rank}"),
+                design_dir=Path(design_dir),
             )
 
-        self.writer.write_on_batch_end(
-            trainer=None,
-            pl_module=None,
-            prediction=refolded,
-            batch=batch_gen,
-            batch_indices=None,
-            batch_idx=batch_idx,
-            dataloader_idx=None,
-        )
+            (Path(design_dir) / const.folding_dirname / f"{sample_id}.npz").unlink(
+                missing_ok=True
+            )
+            if analyzed_sample_id is None:
+                continue
 
-        model.log(f"{logname}/folding_dur", time.time() - start, sync_dist=True)
+            with np.load(
+                self.analyze_task.metrics_dir / f"data_{sample_id}.npz"
+            ) as data_npz:
+                data = {
+                    k: v.item() if v.shape == () else torch.tensor(v)
+                    for k, v in data_npz.items()
+                }
+            with np.load(
+                self.analyze_task.metrics_dir / f"metrics_{sample_id}.npz"
+            ) as metrics_npz:
+                metrics = {
+                    k: v.item() if v.shape == () else torch.tensor(v)
+                    for k, v in metrics_npz.items()
+                }
 
-        basename = f"{design_dir}/sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{batch['id'][0]}"
-        sample_id = basename.split("/")[-1]
-
-        if logname == "val_ligand" and self.ligand_plip:
-            self.analyze_task.noncovalents_original = True
-
-        analyzed_sample_id = self.analyze_task.compute_metrics(
-            sample_id=sample_id,
-            suffix=Path(f"rank{model.trainer.global_rank}"),
-            design_dir=Path(design_dir),
-        )
-
-        (Path(design_dir) / const.folding_dirname / f"{sample_id}.npz").unlink(
-            missing_ok=True
-        )
-        if analyzed_sample_id is None:
-            return
-
-        data = np.load(self.analyze_task.metrics_dir / f"data_{sample_id}.npz")
-        metrics = np.load(self.analyze_task.metrics_dir / f"metrics_{sample_id}.npz")
-        data = {
-            k: v.item() if v.shape == () else torch.tensor(v) for k, v in data.items()
-        }
-        metrics = {
-            k: v.item() if v.shape == () else torch.tensor(v)
-            for k, v in metrics.items()
-        }
-
-        if metrics is not None:
-            self.all_refold_metrics[logname].append(metrics)
-            self.all_refolding_data[logname].append(data)
+            if metrics is not None:
+                self.all_refold_metrics[logname].append(metrics)
+                self.all_refolding_data[logname].append(data)
 
     def on_epoch_end(self, model):
         # Cleanup

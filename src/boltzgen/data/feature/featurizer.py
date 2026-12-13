@@ -782,26 +782,42 @@ def process_token_features(  # noqa: C901, PLR0915, PLR0912
     else:
         num_tokens = len(token_data)
 
-    # Identify head-to-tail protein N-C cyclization residue pairs so they are
-    # never dropped as CYS-CYS disulfides when both termini are CYS.
+    # Single-pass scan over structure bonds to identify both head-to-tail protein
+    # N-C cyclization pairs (so they are never dropped as CYS-CYS disulfides) and
+    # cyclic polymer chains.
+    atom_names = data.structure.atoms["name"]
+    chain_bounds = {
+        idx_chain: (
+            int(chain["res_idx"]),
+            int(chain["res_idx"]) + int(chain["res_num"]) - 1,
+            int(chain["mol_type"]),
+            int(chain["asym_id"]),
+            int(chain["res_num"]),
+        )
+        for idx_chain, chain in enumerate(data.structure.chains)
+        if chain["res_num"] > 2
+    }
     head_to_tail_nc_res_pairs = set()
-    for idx_chain, chain in enumerate(data.structure.chains):
-        if chain["mol_type"] != const.chain_type_ids["PROTEIN"] or chain["res_num"] <= 2:
+    cyclic_ids = {}
+    protein_mol_type = const.chain_type_ids["PROTEIN"]
+    for conn in data.structure.bonds:
+        c1 = int(conn["chain_1"])
+        if c1 != int(conn["chain_2"]) or c1 not in chain_bounds:
             continue
-        first_res = int(chain["res_idx"])
-        last_res = first_res + int(chain["res_num"]) - 1
-        for conn in data.structure.bonds:
-            if not (idx_chain == conn["chain_1"] == conn["chain_2"]):
-                continue
-            for n_end, c_end in ((1, 2), (2, 1)):
-                if (
-                    int(conn[f"res_{n_end}"]) == first_res
-                    and int(conn[f"res_{c_end}"]) == last_res
-                    and data.structure.atoms["name"][conn[f"atom_{n_end}"]] == "N"
-                    and data.structure.atoms["name"][conn[f"atom_{c_end}"]] == "C"
-                ):
-                    head_to_tail_nc_res_pairs.add((first_res, last_res))
-                    head_to_tail_nc_res_pairs.add((last_res, first_res))
+        first_res, last_res, mol_type_c, asym_id_c, res_num_c = chain_bounds[c1]
+        r1 = int(conn["res_1"])
+        r2 = int(conn["res_2"])
+        if r1 == first_res and r2 == last_res:
+            is_nc = atom_names[conn["atom_1"]] == "N" and atom_names[conn["atom_2"]] == "C"
+        elif r2 == first_res and r1 == last_res:
+            is_nc = atom_names[conn["atom_2"]] == "N" and atom_names[conn["atom_1"]] == "C"
+        else:
+            continue
+        if mol_type_c != protein_mol_type or is_nc:
+            cyclic_ids[asym_id_c] = res_num_c
+            if mol_type_c == protein_mol_type:
+                head_to_tail_nc_res_pairs.add((first_res, last_res))
+                head_to_tail_nc_res_pairs.add((last_res, first_res))
 
     tok_to_idx = {tok["token_idx"]: idx for idx, tok in enumerate(token_data)}
     bonds = torch.zeros(num_tokens, num_tokens, dtype=torch.float)
@@ -863,31 +879,7 @@ def process_token_features(  # noqa: C901, PLR0915, PLR0912
         contact_conditioning, num_classes=len(const.contact_conditioning_info)
     )
 
-    # compute cyclic polymer mask
-    cyclic_ids = {}
-    for idx_chain, chain in enumerate(data.structure.chains):
-        if chain["res_num"] <= 2:
-            continue
-        first_res = chain["res_idx"]
-        last_res = first_res + chain["res_num"] - 1
-        for connection in data.structure.bonds:
-            if not idx_chain == connection["chain_1"] == connection["chain_2"]:
-                continue
-            # Protein cyclization requires first N / last C, not a disulfide.
-            # Preserve the existing terminal-bond convention for other polymers.
-            for n_end, c_end in ((1, 2), (2, 1)):
-                if (
-                    connection[f"res_{n_end}"] == first_res
-                    and connection[f"res_{c_end}"] == last_res
-                    and (
-                        chain["mol_type"] != const.chain_type_ids["PROTEIN"]
-                        or (
-                            data.structure.atoms["name"][connection[f"atom_{n_end}"]] == "N"
-                            and data.structure.atoms["name"][connection[f"atom_{c_end}"]] == "C"
-                        )
-                    )
-                ):
-                    cyclic_ids[chain["asym_id"]] = chain["res_num"]
+    # compute cyclic polymer mask (cyclic_ids populated in the single-pass bond scan above)
     cyclic = from_numpy(
         np.array(
             [
@@ -1174,6 +1166,9 @@ def process_atom_features(
 
             fake_atom_mask.append([0] * len(real_atoms))
             fake_atom_mask.append([1] * len(fake_atoms))
+            token_new_to_old = list(
+                range(token["atom_idx"], token["atom_idx"] + len(real_atoms))
+            ) + [-1] * len(fake_atoms)
             assert len(token_atoms) == atom_num
         elif bool(token["design_mask"]) and atom37 and is_protein:
             real_atoms = data.structure.atoms[
@@ -1202,6 +1197,12 @@ def process_atom_features(
                     for name in const.atom_types
                 ]
             )
+            token_new_to_old = [
+                token["atom_idx"] + real_atoms_name_to_idx[name]
+                if name in real_atoms_name_to_idx
+                else -1
+                for name in const.atom_types
+            ]
             placements = np.array(
                 [
                     "." if name in real_atoms_name_to_idx else "CA"
@@ -1221,6 +1222,9 @@ def process_atom_features(
             token_atoms = real_atoms
             fake_atoms = []
             fake_atom_mask.append([0] * atom_num)
+            token_new_to_old = list(
+                range(token["atom_idx"], token["atom_idx"] + len(real_atoms))
+            )
 
         # Add atom ref data
         # element, charge, conformer, chirality
@@ -1427,10 +1431,7 @@ def process_atom_features(
         atom_charge.append(token_atoms_charge)
         atom_conformer.append(token_atoms_conformer)
         atom_chirality.append(token_atoms_chirality)
-        new_to_old_atomidx.extend(
-            range(token["atom_idx"], token["atom_idx"] + len(real_atoms))
-        )
-        new_to_old_atomidx.extend([-1] * len(fake_atoms))
+        new_to_old_atomidx.extend(token_new_to_old)
         atom_idx += len(token_atoms)
 
     backbone_mask = np.concatenate(backbone_mask)

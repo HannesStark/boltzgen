@@ -425,35 +425,19 @@ class ConfidenceHeads(nn.Module):
             max_num_atoms_mask = (
                 feats["atom_to_token"].sum(1).unsqueeze(-1) > arange_max_num_atoms
             )
-            resolved_logits = resolved_logits[:, max_num_atoms_mask.squeeze(0)]
-            resolved_logits = pad(
-                resolved_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
-                value=0,
-            )
+            B_feat = feats["atom_pad_mask"].shape[0]
+            A_pad = feats["atom_pad_mask"].shape[1]
             plddt_logits = plddt_logits.reshape(B, N, self.max_num_atoms_per_token, -1)
-            plddt_logits = plddt_logits[:, max_num_atoms_mask.squeeze(0)]
-            plddt_logits = pad(
-                plddt_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
-                value=0,
-            )
+            resolved_out = resolved_logits.new_zeros((B, A_pad, 2))
+            plddt_out = plddt_logits.new_zeros((B, A_pad, plddt_logits.shape[-1]))
+            for b_f in range(B_feat):
+                sl = slice(b_f * multiplicity, (b_f + 1) * multiplicity)
+                mask_b = max_num_atoms_mask[b_f]
+                n_atoms_b = int(mask_b.sum().item())
+                resolved_out[sl, :n_atoms_b] = resolved_logits[sl, mask_b]
+                plddt_out[sl, :n_atoms_b] = plddt_logits[sl, mask_b]
+            resolved_logits = resolved_out
+            plddt_logits = plddt_out
             atom_pad_mask = feats["atom_pad_mask"].repeat_interleave(multiplicity, 0)
             plddt = compute_aggregated_metric(plddt_logits)
 
@@ -573,17 +557,21 @@ class ConfidenceHeads(nn.Module):
             token_interface_pair_mask.sum(dim=(1, 2)) + 1e-5
         )
 
-        # Compute design metric PDE
-        has_design = bool((feats["design_mask"].sum() > 0).item())
-        is_chain_design_token = (
-            feats["chain_design_mask"].float()
-            if has_design
-            else feats["design_mask"].float()
+        # Compute design metric PDE per record so mixed batches match singletons
+        # without requiring a host-device sync.
+        has_design_tok = feats["design_mask"].sum(dim=1, keepdim=True) > 0
+        has_design_sample = has_design_tok.squeeze(1).repeat_interleave(
+            multiplicity, 0
+        )
+        is_chain_design_token = torch.where(
+            has_design_tok,
+            feats["chain_design_mask"].float(),
+            feats["design_mask"].float(),
         ).repeat_interleave(multiplicity, 0)
-        is_target_token = (
-            1 - feats["chain_design_mask"].float()
-            if has_design
-            else feats["design_mask"].float()
+        is_target_token = torch.where(
+            has_design_tok,
+            1 - feats["chain_design_mask"].float(),
+            feats["design_mask"].float(),
         ).repeat_interleave(multiplicity, 0)
         target_designchain_inter_mask = token_pad_pair_mask * (
             is_chain_design_token[:, :, None] * is_target_token[:, None, :]
@@ -623,12 +611,12 @@ class ConfidenceHeads(nn.Module):
             complex_ipde=complex_ipde,
             interaction_pae=interaction_pae,
             design_to_target_pae=design_to_target_pae,
-            min_design_to_target_pae=min_design_to_target_pae
-            if has_design
-            else nan_pae,
-            min_interaction_pae=min_interaction_pae
-            if has_design
-            else nan_pae.clone(),
+            min_design_to_target_pae=torch.where(
+                has_design_sample, min_design_to_target_pae, nan_pae
+            ),
+            min_interaction_pae=torch.where(
+                has_design_sample, min_interaction_pae, nan_pae
+            ),
         )
 
         # weighted

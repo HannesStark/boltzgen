@@ -126,10 +126,9 @@ class Training(Task):
 
         # slurm
         if self.slurm:
-            raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
-            self.trainer["devices"] = (
-                int(raw_ntasks) if raw_ntasks is not None else "auto"
-            )
+            from boltzgen.task.predict.predict import parse_slurm_ntasks_per_node
+
+            self.trainer["devices"] = parse_slurm_ntasks_per_node()
             self.trainer["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
             devices = self.trainer["devices"]
 
@@ -147,7 +146,7 @@ class Training(Task):
 
         # Create checkpoint callback
         trainer_kwargs = dict(self.trainer)
-        callbacks = list(trainer_kwargs.pop("callbacks", []))
+        callbacks = list(trainer_kwargs.pop("callbacks", None) or [])
         dirpath = f"{self.output}/{self.name}"
         os.makedirs(dirpath, exist_ok=True)
 

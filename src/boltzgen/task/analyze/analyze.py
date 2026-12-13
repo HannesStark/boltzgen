@@ -600,11 +600,12 @@ class Analyze(Task):
             feat = self.data.predict_set.get_sample(
                 design_dir=design_dir, sample_id=sample_id
             )
-        path = feat["path"]
-        if feat["exception"]:
+        if feat.get("exception"):
+            path = feat.get("path", sample_id)
             msg = f"Failed obtaining valid features for {path} due to feat['exception']. Skipping."
             print(msg)
             return None
+        path = feat["path"]
 
         # Protein sequence metrics exclude padding and designed nonprotein tokens.
         res_type_argmax = torch.argmax(feat["res_type"], dim=-1)
@@ -658,7 +659,8 @@ class Analyze(Task):
             if result.get("scoring_mode") == "redesign":
                 metrics["esmfold2_score_metric"] = result["score_metric"]
 
-        target_id = re.search(rf"{self.data.cfg.target_id_regex}", sample_id).group(1)
+        target_match = re.search(rf"{self.data.cfg.target_id_regex}", sample_id)
+        target_id = target_match.group(1) if target_match is not None else sample_id
 
         # Get masks
         design_mask = feat["design_mask"].bool()
@@ -920,23 +922,32 @@ class Analyze(Task):
                     (min_bindsite_design_distances < threshold).float().mean().item()
                 )
 
-        # Count free Cysteines
+        # Count free Cysteines (considering both designed and fixed CYS partners)
         if self.free_cys:
-            cysteine_mask = (
+            all_cys_mask = (
                 torch.argmax(feat["res_type"], dim=-1) == const.token_ids["CYS"]
-            ) & feat["design_mask"].bool()
-            n_cys = int(cysteine_mask.sum().item())
-            if n_cys <= 1:
-                free_cysteines = n_cys
+            )
+            design_cys_mask = all_cys_mask & feat["design_mask"].bool()
+            n_design_cys = int(design_cys_mask.sum().item())
+            n_all_cys = int(all_cys_mask.sum().item())
+            if n_design_cys == 0:
+                free_cysteines = 0
+            elif n_all_cys <= 1:
+                free_cysteines = n_design_cys
             else:
-                cysteine_sulfur_indices = (
-                    torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)[cysteine_mask]
-                    + const.ref_atoms["CYS"].index("SG")
+                sg_offset = (
+                    const.ref_atoms["CYS"].index("SG")
                     - const.ref_atoms["CYS"].index("CA")
                 )
-                cysteine_coords = feat["coords"][0][cysteine_sulfur_indices]
+                rep_atoms = torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)
+                design_cys_coords = feat["coords"][0][
+                    rep_atoms[design_cys_mask] + sg_offset
+                ]
+                all_cys_coords = feat["coords"][0][
+                    rep_atoms[all_cys_mask] + sg_offset
+                ]
                 free_cysteines = 0
-                dist = torch.cdist(cysteine_coords, cysteine_coords)
+                dist = torch.cdist(design_cys_coords, all_cys_coords)
                 for i in range(dist.shape[0]):
                     if dist[i, torch.argsort(dist[i])[1]] > 4.0:
                         free_cysteines += 1
@@ -1055,7 +1066,8 @@ class Analyze(Task):
             if not folded_path.exists():
                 print(f"Folded path does not exist. Skipping: {folded_path}")
                 return None
-            folded = np.load(folded_path)
+            with np.load(folded_path) as folded_npz:
+                folded = {k: folded_npz[k] for k in folded_npz.files}
             folded_raw = folded["res_type"]
             folded_res_type = (
                 folded_raw[0]
@@ -1218,13 +1230,10 @@ class Analyze(Task):
                 print(f"Affinity path does not exist. Skipping: {affinity_path}")
                 return None
 
-            affinity = np.load(
-                self.design_dir / const.affinity_dirname / f"{feat['id']}.npz"
-            )
-
-            for key in const.eval_keys_affinity:
-                if key in affinity:
-                    metrics[key] = affinity[key].item()
+            with np.load(affinity_path) as affinity:
+                for key in const.eval_keys_affinity:
+                    if key in affinity:
+                        metrics[key] = affinity[key].item()
 
             if "affinity_probability_binary1" in metrics:
                 metrics["affinity_probability_binary1>50"] = (
@@ -1257,13 +1266,25 @@ class Analyze(Task):
         return sample_id
 
     @staticmethod
-    def _atomic_savez_compressed(dest: Path, **arrays) -> None:
+    def _default_file_mode() -> int:
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+                for line in status_file:
+                    if line.startswith("Umask:"):
+                        return 0o666 & ~int(line.split(":", 1)[1].strip(), 8)
+        except OSError:
+            pass
+        return 0o644
+
+    @classmethod
+    def _atomic_savez_compressed(cls, dest: Path, **arrays) -> None:
         tmp_fd, tmp_name = tempfile.mkstemp(
             dir=dest.parent, prefix=f".{dest.stem}.", suffix=".tmp.npz"
         )
         try:
             with os.fdopen(tmp_fd, "wb") as handle:
                 np.savez_compressed(handle, **arrays)
+            os.chmod(tmp_name, cls._default_file_mode())
             os.replace(tmp_name, dest)
         except Exception:
             try:

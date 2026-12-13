@@ -509,12 +509,15 @@ class Filter(Task):
         print(f"Total number of designs: {len(self.df):>5}")
         before = len(self.df)
         if before > 1 and self.df["designed_sequence"].duplicated().any():
-            # Rank duplicate sequences so the highest-quality passing structure is
-            # retained rather than whichever row happened to sort first by filename.
-            pass_counts = np.zeros(len(self.df), dtype=np.int64)
+            # Rank duplicate sequences using configured filter pass counts and active
+            # ranking metrics so the best passing structure per sequence is kept.
+            pass_counts = np.zeros(len(self.df), dtype=np.float64)
             for rule in self.filters:
                 if rule["feature"] in self.df.columns:
-                    pass_counts += self._filter_pass_mask(rule).to_numpy(dtype=np.int64)
+                    pass_counts += self._filter_pass_mask(rule).to_numpy(dtype=np.float64)
+            _, max_rank_vals = self._compute_max_rank_from_metrics(
+                pass_counts, require_present=True
+            )
             tie_col = (
                 self.esmfold2_score_key
                 if self.use_esmfold2 and self.esmfold2_score_key in self.df.columns
@@ -542,7 +545,7 @@ class Filter(Task):
                 if "filter_rmsd" in self.df.columns
                 else np.zeros(len(self.df), dtype=np.float64)
             )
-            order = np.lexsort((rmsd_vals, -tie_vals, -pass_counts))
+            order = np.lexsort((rmsd_vals, -tie_vals, max_rank_vals, -pass_counts))
             keep_idx = self.df.iloc[order].drop_duplicates(
                 subset="designed_sequence", keep="first"
             ).index
@@ -558,6 +561,60 @@ class Filter(Task):
         else:
             passed = values >= rule["threshold"]
         return passed.fillna(value=False)
+
+    def _rank_metric_column(
+        self, values: pd.Series, num_passed: np.ndarray
+    ) -> np.ndarray:
+        vals_np = (
+            pd.to_numeric(values, errors="coerce")
+            .fillna(-np.inf)
+            .to_numpy(dtype=np.float64)
+        )
+        n_rows = len(vals_np)
+        order = np.lexsort((-vals_np, -num_passed))
+        sorted_passed = num_passed[order]
+        sorted_vals = vals_np[order]
+        ranks = np.empty(n_rows, dtype=np.int64)
+        ranks[order[0]] = 1
+        for pos in range(1, n_rows):
+            cur = order[pos]
+            prev = order[pos - 1]
+            if (
+                sorted_passed[pos] == sorted_passed[pos - 1]
+                and sorted_vals[pos] == sorted_vals[pos - 1]
+            ):
+                ranks[cur] = ranks[prev]
+            else:
+                ranks[cur] = pos + 1
+        return ranks
+
+    def _compute_max_rank_from_metrics(
+        self, num_passed: np.ndarray, *, require_present: bool = False
+    ) -> tuple[pd.DataFrame, np.ndarray]:
+        n_rows = len(self.df)
+        rank_df = pd.DataFrame(index=self.df.index)
+        for col, inverse_importance in self.metrics.items():
+            if inverse_importance is None:
+                continue
+            if require_present and col not in self.df.columns:
+                continue
+            if n_rows == 0:
+                rank_df[f"rank_{col}"] = pd.Series(dtype=float, index=self.df.index)
+                continue
+            ranks = self._rank_metric_column(self.df[col], num_passed)
+            rank_df[f"rank_{col}"] = ranks / inverse_importance
+
+        if n_rows == 0:
+            max_rank = np.empty(0, dtype=np.float64)
+        elif rank_df.shape[1] == 0:
+            # No active ranking metrics: preserve filter pass count as primary key.
+            max_rank = self._rank_metric_column(
+                pd.Series(np.zeros(n_rows, dtype=np.float64), index=self.df.index),
+                num_passed,
+            ).astype(np.float64)
+        else:
+            max_rank = rank_df.max(axis=1).to_numpy(dtype=np.float64)
+        return rank_df, max_rank
 
     def filter_df(self):
         filter_cols = set()
@@ -633,13 +690,15 @@ class Filter(Task):
         self.df["absolute_score"] /= total_importance
 
         self.df["structure_confidence"] = 0.0
-        weight_sum = 0
+        weight_sum = 0.0
         for col in ["design_iiptm", "design_ptm", "min_design_to_target_pae"]:
-            weight = importances[col]
             norm_col = col + "_z"
-            weight_sum += abs(weight)
-            self.df["structure_confidence"] += weight * self.df[norm_col]
-        self.df["structure_confidence"] /= weight_sum
+            if norm_col in self.df.columns:
+                weight = importances[col]
+                weight_sum += abs(weight)
+                self.df["structure_confidence"] += weight * self.df[norm_col]
+        if weight_sum > 0:
+            self.df["structure_confidence"] /= weight_sum
 
         for flt in self.filters:
             feat = flt["feature"]
@@ -656,48 +715,26 @@ class Filter(Task):
 
 
     def sort_df(self):
-        rank_df = pd.DataFrame(index=self.df.index)
         n_rows = len(self.df)
 
         # 1. For each row, compute its rank according to each metric.
         # Scale the ranks by importance (divide by inverse_importance).
         # Rank lexicographically on (num_filters_passed, metric) descending with NaNs
-        # placed deterministically last (avoiding NaN tuple-comparison corruption).
-        num_passed = pd.to_numeric(
-            self.df["num_filters_passed"], errors="coerce"
-        ).fillna(-np.inf)
-        for col, inverse_importance in self.metrics.items():
-            if self.metrics[col] is None:
-                continue
-
-            vals = pd.to_numeric(self.df[col], errors="coerce").fillna(-np.inf)
-            if n_rows == 0:
-                rank_df[f"rank_{col}"] = pd.Series(dtype=float, index=self.df.index)
-                continue
-            order = np.lexsort((-vals.to_numpy(), -num_passed.to_numpy()))
-            sorted_passed = num_passed.to_numpy()[order]
-            sorted_vals = vals.to_numpy()[order]
-            ranks = np.empty(n_rows, dtype=np.int64)
-            ranks[order[0]] = 1
-            for pos in range(1, n_rows):
-                cur = order[pos]
-                prev = order[pos - 1]
-                if (
-                    sorted_passed[pos] == sorted_passed[pos - 1]
-                    and sorted_vals[pos] == sorted_vals[pos - 1]
-                ):
-                    ranks[cur] = ranks[prev]
-                else:
-                    ranks[cur] = pos + 1
-            rank_df[f"rank_{col}"] = ranks / inverse_importance
+        # placed deterministically last and boolean metrics cast safely to float64.
+        num_passed = (
+            pd.to_numeric(self.df["num_filters_passed"], errors="coerce")
+            .fillna(-np.inf)
+            .to_numpy(dtype=np.float64)
+        )
+        rank_df, max_rank = self._compute_max_rank_from_metrics(num_passed)
         self.df = pd.concat([self.df, rank_df], axis=1)
 
         # 2. For each row, find the max (worst) rank across the metrics.
         # This single value determines its final rank group.
-        if rank_df.shape[1] == 0:
-            self.df["max_rank"] = 1.0 if n_rows > 0 else pd.Series(dtype=float, index=self.df.index)
+        if n_rows == 0:
+            self.df["max_rank"] = pd.Series(dtype=float, index=self.df.index)
         else:
-            self.df["max_rank"] = rank_df.max(axis=1)
+            self.df["max_rank"] = max_rank
 
         # 3. Sort by this new max_rank and then create the final dense rank,
         # which is equivalent to the original 'rank_counter'.

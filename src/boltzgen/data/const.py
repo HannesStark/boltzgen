@@ -3461,6 +3461,7 @@ training_task_probabilities_simple = {
 eval_keys_confidence = [
     "ligand_iptm",
     "interaction_pae",
+    "design_to_target_pae",
     "min_interaction_pae",
     "min_design_to_target_pae",
     "iptm",

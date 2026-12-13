@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 from collections import defaultdict
 from rdkit.Chem import Mol
 import pickle
+import zipfile
 
 import numpy as np
 import pytorch_lightning as pl
@@ -85,11 +86,16 @@ def collate(data: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
 
     """
     if any(d.get("exception") for d in data):
-        return {
-            "exception": [True for _ in data],
-            "id": [d.get("id") for d in data],
-            "path": [d.get("path") for d in data],
-        }
+        good = [d for d in data if not d.get("exception")]
+        if not good:
+            return {
+                "exception": [True for _ in data],
+                "id": [d.get("id") for d in data],
+                "path": [d.get("path") for d in data],
+            }
+        bad_ids = [d.get("id", d.get("path", "unknown")) for d in data if d.get("exception")]
+        print(f"WARNING: Skipping failed records in batch: {bad_ids}")
+        data = good
 
     # Get the keys
     keys = data[0].keys()
@@ -344,19 +350,22 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
 
         """
         # Get metadata
-
-        if self.reference_metadata_dir:
-            reference_metadata_path = self.reference_metadata_dir / metadata_path.name
-            metadata = np.load(reference_metadata_path)
-        else:
-            metadata = np.load(metadata_path)
-
-        # get conditioning information from metadata
-        metadata_design_mask = metadata["design_mask"]
-        if self.use_new_design_mask:
-            design_mask = metadata["inverse_fold_design_mask"].astype(np.float32)
-        else:
-            design_mask = metadata_design_mask
+        meta_path = (
+            self.reference_metadata_dir / metadata_path.name
+            if self.reference_metadata_dir
+            else metadata_path
+        )
+        try:
+            with np.load(meta_path) as metadata_npz:
+                metadata = {k: metadata_npz[k] for k in metadata_npz.files}
+            metadata_design_mask = metadata["design_mask"]
+            if self.use_new_design_mask:
+                design_mask = metadata["inverse_fold_design_mask"].astype(np.float32)
+            else:
+                design_mask = metadata_design_mask
+        except (FileNotFoundError, OSError, KeyError, ValueError, zipfile.BadZipFile) as e:
+            print(f"Failed to load metadata {meta_path} with error {e}. Skipping.")  # noqa: T201
+            raise DataFetchException() from e
 
         ss_type = None
         if "ss_type" in metadata:
@@ -431,7 +440,7 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
                         mol = pickle.load(handle)
                     element_counts = defaultdict(int)
                     for atom in mol.GetAtoms():
-                        symbol = atom.GetSymbol()
+                        symbol = atom.GetSymbol().upper()
                         element_counts[symbol] += 1
                         atom.SetProp("name", f"{symbol}{element_counts[symbol]}")
                     extra_mols[mol_path.stem] = mol
@@ -601,6 +610,8 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
                 f"WARNING: len(tokenized.tokens) [{len(tokenized.tokens)}] != len(design_mask) "
                 f"[{len(design_mask)}] for {path}"
             )
+            features["id"] = path.stem
+            features["path"] = path
             features["exception"] = True
             return features
         else:

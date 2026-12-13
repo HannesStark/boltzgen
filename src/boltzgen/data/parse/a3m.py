@@ -39,13 +39,14 @@ def _process_a3m(
     sequences = []
     deletions = []
     residues = []
+    expected_len: Optional[int] = None
 
     seq_idx = 0
     taxonomy_id = -1
     seq_chunks: list[str] = []
 
     def _flush_record() -> bool:
-        nonlocal seq_idx
+        nonlocal seq_idx, expected_len
         if not seq_chunks:
             return False
         seq_line = "".join(seq_chunks)
@@ -75,6 +76,14 @@ def _process_a3m(
                 deletion.append((res_idx, count))
                 count = 0
             res_idx += 1
+
+        if expected_len is None:
+            expected_len = len(residue)
+        elif len(residue) != expected_len:
+            raise ValueError(
+                f"A3M aligned sequence width mismatch at record {seq_idx}: "
+                f"got {len(residue)} aligned columns, expected {expected_len}."
+            )
 
         res_start = len(residues)
         res_end = res_start + len(residue)

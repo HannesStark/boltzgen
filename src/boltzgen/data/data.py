@@ -225,9 +225,67 @@ def convert_atom_name(name: str) -> Tuple[int, int, int, int]:
     return tuple(name)
 
 
+_FAKE_OR_MASK_ATOM_RE = re.compile(
+    rf"(?:{re.escape(const.fake_element.upper())}|{re.escape(const.mask_element.upper())})\d+"
+)
+_SMILES_LIG_RES_RE = re.compile(r"LIG\d+")
+
+
+def is_fake_or_mask_atom_name(atom_name: str, mol_type: int) -> bool:
+    """Return True for synthetic fake/mask atoms on polymer residues."""
+    return (
+        mol_type != const.chain_type_ids["NONPOLYMER"]
+        and _FAKE_OR_MASK_ATOM_RE.fullmatch(atom_name.upper()) is not None
+    )
+
+
+def map_chain_names_unique(
+    chains, *, strip_digits: bool = True, first_char_only: bool = False
+) -> dict[str, str]:
+    """Map raw chain names to unique output chain IDs, extending past 36 chains."""
+    pool = (
+        list(reversed(string.ascii_uppercase))
+        + list(reversed(string.digits))
+        + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
+    )
+
+    def _base_name(raw: str) -> str:
+        if first_char_only:
+            return raw[0] if raw else ""
+        return re.sub(r"\d+", "", raw) if strip_digits else raw
+
+    raw_ids = [
+        c["name"].item() if hasattr(c["name"], "item") else str(c["name"])
+        for c in chains
+    ]
+    preferred = [_base_name(raw) for raw in raw_ids]
+    preferred_set = set(preferred)
+    used: set[str] = set()
+    mapping: dict[str, str] = {}
+    pool_idx = 0
+    for old_id, base in zip(raw_ids, preferred):
+        new_id = base
+        if not new_id or new_id in used:
+            while pool_idx < len(pool) and (
+                pool[pool_idx] in preferred_set or pool[pool_idx] in used
+            ):
+                pool_idx += 1
+            if pool_idx < len(pool):
+                new_id = pool[pool_idx]
+                pool_idx += 1
+        mapping[old_id] = new_id
+        used.add(new_id)
+    return mapping
+
+
 @functools.lru_cache(maxsize=4096)
 def elem_from_name(atom_name, res_name):
     atom_key = re.sub(r"\d", "", atom_name).upper()
+    if (
+        _SMILES_LIG_RES_RE.fullmatch(str(res_name)) is not None
+        and atom_key in const.element_to_atomic_num
+    ):
+        return atom_key
     if atom_key in const.ambiguous_atoms:
         if isinstance(const.ambiguous_atoms[atom_key], str):
             element = const.ambiguous_atoms[atom_key]
@@ -463,6 +521,7 @@ class Structure(NumpySerializable):
 
         # get size protein
         num_atoms1 = str_1.atoms.shape[0]
+        num_atoms2 = str_2.atoms.shape[0]
         num_res1 = str_1.residues.shape[0]
         num_chains1 = str_1.chains.shape[0]
 
@@ -575,13 +634,43 @@ class Structure(NumpySerializable):
         # Build new mask
         mask = np.concatenate([str_1.mask.copy(), str_2.mask.copy()])
 
-        # Build new ensemble
-        # A retained empty leading chain contributes no coordinate models.
-        ensemble = (str_2.ensemble if num_atoms1 == 0 else str_1.ensemble).copy()
-        ensemble["atom_num"] = atoms.shape[0]
-
-        # Build new coords
-        coords = np.concatenate([str_1.coords.copy(), str_2.coords.copy()])
+        # Build new ensemble and coords, preserving per-model blocks when both
+        # structures have matching multi-model ensembles.
+        if num_atoms1 == 0:
+            ensemble = str_2.ensemble.copy()
+            ensemble["atom_num"] = atoms.shape[0]
+            coords = str_2.coords.copy()
+        elif num_atoms2 == 0:
+            ensemble = str_1.ensemble.copy()
+            ensemble["atom_num"] = atoms.shape[0]
+            coords = str_1.coords.copy()
+        elif len(str_1.ensemble) > 1 and len(str_1.ensemble) == len(str_2.ensemble):
+            total_atoms = atoms.shape[0]
+            coord_blocks = []
+            ensemble_rows = []
+            for m, (e1, e2) in enumerate(zip(str_1.ensemble, str_2.ensemble)):
+                c1 = str_1.coords[
+                    int(e1["atom_coord_idx"]) : int(e1["atom_coord_idx"]) + int(e1["atom_num"])
+                ]
+                c2 = str_2.coords[
+                    int(e2["atom_coord_idx"]) : int(e2["atom_coord_idx"]) + int(e2["atom_num"])
+                ]
+                coord_blocks.append(c1)
+                coord_blocks.append(c2)
+                ensemble_rows.append((m * total_atoms, total_atoms))
+            coords = np.concatenate(coord_blocks)
+            ensemble = np.array(ensemble_rows, dtype=Ensemble)
+        else:
+            ensemble = np.array([(0, atoms.shape[0])], dtype=Ensemble)
+            e1 = str_1.ensemble[0]
+            e2 = str_2.ensemble[0]
+            c1 = str_1.coords[
+                int(e1["atom_coord_idx"]) : int(e1["atom_coord_idx"]) + int(e1["atom_num"])
+            ]
+            c2 = str_2.coords[
+                int(e2["atom_coord_idx"]) : int(e2["atom_coord_idx"]) + int(e2["atom_num"])
+            ]
+            coords = np.concatenate([c1.copy(), c2.copy()])
 
         # Interfaces
         interfaces_1 = str_1.interfaces.copy()
@@ -953,8 +1042,9 @@ class Structure(NumpySerializable):
 
         """
 
-        # Take subsets
-        atom_indices = np.arange(len(structure.atoms))[atom_indices]
+        # Take subsets in ascending canonical atom order so each residue's and
+        # chain's selected atoms remain contiguous in the resulting table.
+        atom_indices = np.unique(np.arange(len(structure.atoms))[atom_indices])
         atoms = structure.atoms[atom_indices].copy()
 
         # Include any residue that retains at least one selected atom (not just atom 0).
@@ -1788,23 +1878,7 @@ class Structure(NumpySerializable):
 def biotite_array_from_feat(feat):
     struc, _, _ = Structure.from_feat(feat)
 
-    chain_names = [re.sub(r"\d+", "", c["name"]) for c in struc.chains]
-    chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
-        reversed(string.digits)
-    )
-    used_names = []
-    old_to_new_chainid = {}
-    for chain in struc.chains:
-        old_chainid = chain["name"].item()
-        new_chainid = re.sub(r"\d+", "", old_chainid)
-        if new_chainid in used_names:
-            # Find next unused chain ID from the pool
-            for candidate in chain_id_pool:
-                if candidate not in chain_names and candidate not in used_names:
-                    new_chainid = candidate
-                    break
-        old_to_new_chainid[old_chainid] = new_chainid
-        used_names.append(new_chainid)
+    old_to_new_chainid = map_chain_names_unique(struc.chains, strip_digits=True)
 
     ref_charge = feat["ref_charge"]
     if torch.is_tensor(ref_charge):
@@ -1812,8 +1886,6 @@ def biotite_array_from_feat(feat):
     else:
         ref_charge_np = np.asarray(ref_charge)
 
-    fake_upper = const.fake_element.upper()
-    mask_upper = const.mask_element.upper()
     formal_charges = const.formal_charges
 
     all_atoms = struc.atoms
@@ -1855,12 +1927,7 @@ def biotite_array_from_feat(feat):
                 element = elem_from_name(atom_name, res_name)
 
                 # Skip fake/mask atoms on polymer residues without colliding with real ligand atoms.
-                if (
-                    chain["mol_type"] != const.chain_type_ids["NONPOLYMER"]
-                    and re.fullmatch(
-                        rf"(?:{fake_upper}|{mask_upper})\d+", atom_name.upper()
-                    )
-                ):
+                if is_fake_or_mask_atom_name(atom_name, int(chain["mol_type"])):
                     assert (
                         element == const.fake_element or element == const.mask_element
                     ), "Atom name not consistent with element for possible fake atom."

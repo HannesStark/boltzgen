@@ -188,5 +188,5 @@ def compute_bond_loss(pred_atom_coords, true_coords, feats):
         )
         num_bonds += pred_bond_lengths.shape[1]
     if num_bonds > 0:
-        bond_loss /= num_bonds
+        return bond_loss.sum() / (num_bonds * mult), num_bonds
     return bond_loss.mean(), num_bonds

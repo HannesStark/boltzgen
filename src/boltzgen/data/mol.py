@@ -1,4 +1,5 @@
 import itertools
+import math
 import os
 import pickle
 from pathlib import Path
@@ -308,10 +309,21 @@ def minimum_lddt_symmetry_coords(
         coords[:, : len(crop_to_all_atom_map)], coords[:, : len(crop_to_all_atom_map)]
     )
 
-    # Check best symmetry on chain swap
+    # Check best symmetry on chain swap, scoring the unpermuted identity baseline first
+    # so symmetry selection can never degrade an already-aligned prediction.
     best_true_coords = all_coords[:, crop_to_all_atom_map].clone()
     best_true_resolved_mask = all_resolved_mask[crop_to_all_atom_map].clone()
     best_lddt = -1.0
+    if torch.sum(best_true_resolved_mask) > 3:
+        dmat_identity = torch.cdist(best_true_coords, best_true_coords)
+        identity_pair_mask = (
+            best_true_resolved_mask[:, None]
+            * best_true_resolved_mask[None, :]
+            * (1 - torch.eye(len(best_true_resolved_mask))).to(best_true_resolved_mask)
+        )
+        best_lddt = lddt_dist(
+            dmat_predicted, dmat_identity, identity_pair_mask, cutoff=15.0, per_atom=False
+        )[0].item()
     for c in chain_symmetries:
         true_all_coords = all_coords.clone()
         true_all_resolved_mask = all_resolved_mask.clone()
@@ -672,22 +684,9 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
 
     # Compute the symmetries between chains
     symmetries = []
-    swaps = []
     for i, chain in enumerate(structure.chains):
         start = chain_atom_idx[i]
         end = start + chain_atom_num[i]
-
-        if chain_in_crop[i]:
-            possible_swaps = []
-            for j, chain2 in enumerate(structure.chains):
-                start2 = chain_atom_idx[j]
-                end2 = start2 + chain_atom_num[j]
-                if (
-                    chain["entity_id"] == chain2["entity_id"]
-                    and end - start == end2 - start2
-                ):
-                    possible_swaps.append((start, end, start2, end2, i, j))
-            swaps.append(possible_swaps)
 
         found = False
         for symmetry_idx, symmetry in enumerate(symmetries):
@@ -703,26 +702,48 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
                     (i, start, end, chain_in_crop[i], chain["mol_type"])
                 )
                 found = True
+                break
         if not found:
             symmetries.append([(i, start, end, chain_in_crop[i], chain["mol_type"])])
 
-    # Generate injective per-symmetry-group assignments directly via permutations
-    # so homomers with >= 6 copies are never starved by invalid Cartesian prefixes.
+    # Generate injective per-symmetry-group assignments directly via permutations,
+    # always preserving the identity assignment first so symmetry selection never
+    # loses the unpermuted ground truth on large homomers.
     group_assignments = []
+    per_group_limit = max(1, max_n_symmetries * 2)
     for sym_group in symmetries:
         src_chains = [entry for entry in sym_group if entry[3]]
         if not src_chains:
             continue
-        group_perms = [
-            tuple(
-                (src[1], src[2], dst[1], dst[2], src[0], dst[0])
-                for src, dst in zip(src_chains, perm)
-            )
-            for perm in itertools.islice(
-                itertools.permutations(sym_group, len(src_chains)),
-                max_n_symmetries * 2,
-            )
-        ]
+        identity_assign = tuple(
+            (src[1], src[2], src[1], src[2], src[0], src[0]) for src in src_chains
+        )
+        group_perms = [identity_assign]
+        seen_perms = {identity_assign}
+        total_perms = math.perm(len(sym_group), len(src_chains))
+        if total_perms <= per_group_limit:
+            for perm in itertools.permutations(sym_group, len(src_chains)):
+                assign = tuple(
+                    (src[1], src[2], dst[1], dst[2], src[0], dst[0])
+                    for src, dst in zip(src_chains, perm)
+                )
+                if assign not in seen_perms:
+                    seen_perms.add(assign)
+                    group_perms.append(assign)
+        else:
+            # Sample diverse random injective assignments across the full permutation space.
+            attempts = 0
+            max_attempts = per_group_limit * 4
+            while len(group_perms) < per_group_limit and attempts < max_attempts:
+                attempts += 1
+                perm = random.sample(sym_group, len(src_chains))
+                assign = tuple(
+                    (src[1], src[2], dst[1], dst[2], src[0], dst[0])
+                    for src, dst in zip(src_chains, perm)
+                )
+                if assign not in seen_perms:
+                    seen_perms.add(assign)
+                    group_perms.append(assign)
         group_assignments.append(group_perms)
 
     if group_assignments:
@@ -736,7 +757,13 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
         combinations = []
 
     if len(combinations) > max_n_symmetries:
-        combinations = random.sample(combinations, max_n_symmetries)
+        if max_n_symmetries <= 1:
+            combinations = combinations[:max_n_symmetries]
+        else:
+            # Always keep combinations[0] (the identity assignment).
+            combinations = [combinations[0]] + random.sample(
+                combinations[1:], max_n_symmetries - 1
+            )
 
     if len(combinations) == 0:
         combinations.append([])

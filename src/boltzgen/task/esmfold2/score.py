@@ -301,8 +301,13 @@ class ESMFold2Score(Task):
                     if visible_raw is not None
                     else None
                 )
+                if visible_tokens is not None and len(visible_tokens) == 0:
+                    raise RuntimeError(
+                        "ESMFold2 scoring requires at least one visible CUDA GPU "
+                        "(CUDA_VISIBLE_DEVICES is empty)."
+                    )
                 max_workers = min(self.devices, len(pending_requests))
-                if visible_tokens:
+                if visible_tokens is not None:
                     max_workers = min(max_workers, len(visible_tokens))
                 for index in range(max_workers):
                     manifest = staging_dir / f"worker_{index}.json"
@@ -312,7 +317,7 @@ class ESMFold2Score(Task):
                     ]
                     manifest.write_text(json.dumps(worker_requests))
                     worker_env = os.environ.copy()
-                    if visible_tokens:
+                    if visible_tokens is not None:
                         worker_env["CUDA_VISIBLE_DEVICES"] = visible_tokens[index]
                         worker_device = "cuda:0"
                     elif max_workers > 1:

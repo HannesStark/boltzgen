@@ -295,7 +295,7 @@ class CoordinateConditioning(Module):
             fourier_to_single = self.fourier_to_single(normed_fourier)
             s = rearrange(fourier_to_single, "b d -> b 1 d") + s
 
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(device_type=feats["ref_pos"].device.type, enabled=False):
             atom_mask = feats["atom_pad_mask"].bool()
             atom_ref_pos = feats["ref_pos"]
             atom_uid = feats["ref_space_uid"]
@@ -485,7 +485,7 @@ class AtomEncoder(Module):
         z=None,  # Float['bm n n tz'],
         use_kernels: bool = False,
     ):
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(device_type=feats["ref_pos"].device.type, enabled=False):
             B, N, _ = feats["ref_pos"].shape
             atom_mask = feats["atom_pad_mask"].bool()  # Bool['b m'],
 
@@ -517,7 +517,7 @@ class AtomEncoder(Module):
                 single_to_keys, indexing_matrix=keys_indexing_matrix, W=W, H=H
             )
 
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(device_type=c.device.type, enabled=False):
             atom_ref_pos_queries = atom_ref_pos.view(B, K, W, 1, 3)
             atom_ref_pos_keys = to_keys(atom_ref_pos).view(B, K, 1, H, 3)
 
@@ -685,7 +685,7 @@ class AtomAttentionEncoder(Module):
             to_keys=to_keys,
         )
 
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(device_type=q.device.type, enabled=False):
             q_to_a = self.atom_to_token_trans(q).float()
             atom_to_token = feats["atom_to_token"].float()
             atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
@@ -750,7 +750,7 @@ class AtomAttentionDecoder(Module):
         to_keys,
         multiplicity=1,
     ):
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(device_type=a.device.type, enabled=False):
             atom_to_token = feats["atom_to_token"].float()
             atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
 

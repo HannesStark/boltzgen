@@ -1639,7 +1639,7 @@ def weighted_minimum_rmsd(
         torch.sum(mse_loss * align_weights * atom_mask, dim=-1)
         / torch.sum(align_weights * atom_mask, dim=-1)
     )
-    best_rmsd = torch.min(rmsd.reshape(-1, multiplicity), dim=1).values
+    best_rmsd = torch.min(rmsd.reshape(multiplicity, -1), dim=0).values
 
     # Take best rmsd across diffusion samples (multiplicity) and average across
     # conformers in ensemble
@@ -1775,7 +1775,7 @@ def compute_subset_rmsd(
         torch.sum(mse * rmsd_mask, dim=-1)
         / torch.sum(rmsd_mask, dim=-1).clamp_min(1e-7)
     )
-    best_rmsd = torch.min(rmsd.reshape(-1, multiplicity), dim=1).values
+    best_rmsd = torch.min(rmsd.reshape(multiplicity, -1), dim=0).values
     return rmsd, best_rmsd
 
 

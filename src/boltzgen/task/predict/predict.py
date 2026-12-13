@@ -115,6 +115,17 @@ def release_unused_cached_models(retain_keys: set) -> None:
             torch.cuda.empty_cache()
 
 
+def parse_slurm_ntasks_per_node() -> Union[int, str]:
+    """Parse SLURM_NTASKS_PER_NODE (including formats like '4(x2)' or '4,2')."""
+    raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
+    if not raw_ntasks:
+        return "auto"
+    token = raw_ntasks.split("(", 1)[0].split(",", 1)[0].strip()
+    if not token:
+        return "auto"
+    return int(token)
+
+
 def build_predict_trainer(
     trainer_cfg: dict,
     *,
@@ -126,29 +137,30 @@ def build_predict_trainer(
     """Configure and validate a Lightning Trainer for single- or multi-GPU prediction."""
     trainer_args = dict(trainer_cfg)
     if slurm:
-        raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
-        trainer_args["devices"] = int(raw_ntasks) if raw_ntasks is not None else "auto"
+        trainer_args["devices"] = parse_slurm_ntasks_per_node()
         trainer_args["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
 
     devices = trainer_args.get("devices", 1)
-    num_devices = (
-        len(devices)
-        if isinstance(devices, (list, listconfig.ListConfig))
-        else devices
+    is_device_seq = isinstance(devices, (list, tuple, listconfig.ListConfig))
+    num_devices = len(devices) if is_device_seq else devices
+    if isinstance(num_devices, int) and num_devices > 1 and num_devices > num_samples:
+        count = max(1, num_samples)
+        devices = list(devices)[:count] if is_device_seq else count
+        msg = f"Fewer designs than devices. Setting devices to {devices}."
+        print(msg)
+        trainer_args["devices"] = devices
+        num_devices = count
+    elif is_device_seq and isinstance(devices, tuple):
+        trainer_args["devices"] = list(devices)
+
+    num_nodes = trainer_args.get("num_nodes", 1)
+    default_strategy = (
+        DDPStrategy()
+        if (isinstance(num_devices, int) and num_devices > 1)
+        or (isinstance(num_nodes, int) and num_nodes > 1)
+        else "auto"
     )
-    strategy = "auto"
-    if isinstance(num_devices, int) and num_devices > 1:
-        strategy = DDPStrategy()
-        if num_devices > num_samples:
-            count = max(1, num_samples)
-            devices = (
-                list(devices)[:count]
-                if isinstance(devices, (list, listconfig.ListConfig))
-                else count
-            )
-            msg = f"Fewer designs than devices. Setting devices to {devices}."
-            print(msg)
-            trainer_args["devices"] = devices
+    trainer_args.setdefault("strategy", default_strategy)
 
     if (
         not slurm
@@ -171,7 +183,6 @@ def build_predict_trainer(
 
     trainer = Trainer(
         default_root_dir=output,
-        strategy=strategy,
         callbacks=callbacks,
         **trainer_args,
     )
@@ -299,24 +310,21 @@ class Predict(Task):
             if self.debug:
                 if isinstance(devices, int):
                     devices = 1
-                elif isinstance(devices, (list, listconfig.ListConfig)):
+                elif isinstance(devices, (list, tuple, listconfig.ListConfig)):
                     devices = [devices[0]]
                 self.trainer["devices"] = devices
                 self.data.num_workers = 0
 
             # slurm
             if self.slurm:
-                raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
-                self.trainer["devices"] = (
-                    int(raw_ntasks) if raw_ntasks is not None else "auto"
-                )
+                self.trainer["devices"] = parse_slurm_ntasks_per_node()
                 self.trainer["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
                 devices = self.trainer["devices"]
 
             # Set up device count early to know if model caching applies
             num_devices = (
                 len(devices)
-                if isinstance(devices, (list, listconfig.ListConfig))
+                if isinstance(devices, (list, tuple, listconfig.ListConfig))
                 else devices
             )
             single_device = (

@@ -873,16 +873,18 @@ def parse_connection(
         if (str(res.auth_idx) == res_2_id)
     )
 
-    # Get atom indices
+    # Get atom indices (case-insensitive to handle historical mixed-case vs uppercase CIF names)
+    p1_name = connection.partner1.atom_name.upper()
+    p2_name = connection.partner2.atom_name.upper()
     atom_index_1 = next(
         idx
         for idx, atom in enumerate(res_1.atoms)
-        if atom.name == connection.partner1.atom_name
+        if atom.name.upper() == p1_name
     )
     atom_index_2 = next(
         idx
         for idx, atom in enumerate(res_2.atoms)
-        if atom.name == connection.partner2.atom_name
+        if atom.name.upper() == p2_name
     )
 
     conn = ParsedConnection(
@@ -974,33 +976,13 @@ def mmcif_from_block(  # noqa: C901, PLR0915, PLR0912
     method = get_method(block)
     temperature, ph = get_experiment_conditions(block)
 
-    # We can parse the "_entity_poly_seq" directly from the block when polymers exist.
-    # [[[index_id, mon_id], ...], [[index_id, mon_id], ...], ..]
+    # Parse "_entity_poly_seq" directly from the block (supports both loop_ and single-row pair tables).
     entity_poly_seq = {}
-    try:
-        entity_poly_seq_block_idx = block.get_index("_entity_poly_seq.entity_id")
-    except RuntimeError:
-        entity_poly_seq_block_idx = None
-    if entity_poly_seq_block_idx is not None:
-        eps_loop = block[entity_poly_seq_block_idx].loop
-        if eps_loop is not None and eps_loop.length() > 0:
-            eps_label_id_idx = eps_loop.tags.index("_entity_poly_seq.num")
-            eps_entity_id_idx = eps_loop.tags.index("_entity_poly_seq.entity_id")
-            eps_mon_id_idx = eps_loop.tags.index("_entity_poly_seq.mon_id")
-
-            curr_seqid_mon = []
-            curr_entity_id = eps_loop[0, eps_entity_id_idx]
-            for i in range(eps_loop.length()):
-                entity_id = eps_loop[i, eps_entity_id_idx]
-                num = eps_loop[i, eps_label_id_idx]
-                mon_id = eps_loop[i, eps_mon_id_idx]
-
-                if entity_id != curr_entity_id:
-                    entity_poly_seq[str(curr_entity_id)] = curr_seqid_mon
-                    curr_entity_id = entity_id
-                    curr_seqid_mon = []
-                curr_seqid_mon.append([int(num), mon_id])
-            entity_poly_seq[str(curr_entity_id)] = curr_seqid_mon
+    eps_table = block.find(
+        ["_entity_poly_seq.entity_id", "_entity_poly_seq.num", "_entity_poly_seq.mon_id"]
+    )
+    for row in eps_table:
+        entity_poly_seq.setdefault(str(row[0]), []).append([int(row[1]), row[2]])
 
     # Load structure object
     structure = gemmi.make_structure_from_block(block)

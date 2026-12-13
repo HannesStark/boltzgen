@@ -752,9 +752,14 @@ class InverseFoldingDecoder(nn.Module):
             aggregated_logits = aggregated_logits / len(positions)
 
             # Combine per-residue constraints across all tied symmetric positions.
-            group_mask = per_residue_mask[positions].amin(dim=0, keepdim=True)
-            if not bool((group_mask > -self.inf / 2).any().item()):
-                # Conflicting constraints across symmetric positions: fall back to anchor.
+            if len(positions) > 1:
+                group_mask = per_residue_mask[positions].amin(dim=0, keepdim=True)
+                if not bool((group_mask > -self.inf / 2).any().item()):
+                    raise ValueError(
+                        f"Conflicting amino acid constraints across tied symmetric positions {positions}: "
+                        "no amino acid is allowed by all positions in the group."
+                    )
+            else:
                 group_mask = per_residue_mask[i : i + 1]
 
             # Sample from aggregated logits

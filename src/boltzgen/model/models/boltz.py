@@ -1815,7 +1815,6 @@ class Boltz(LightningModule):
                 and (
                     "out_token_feat_update" in pn
                     or "confidence_module" in pn
-                    or "affinity_module" in pn
                 )
             ]
 
@@ -1914,17 +1913,30 @@ class Boltz(LightningModule):
                 print(f"Image logging failed for {name} {str(path)}.")  # noqa: T201
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
-        # Ignore the lr from the checkpoint
         lr = self.training_args.max_lr
         weight_decay = self.training_args.weight_decay
+        saved_training_args = (
+            checkpoint.get("hyper_parameters", {}).get("training_args", {})
+            if isinstance(checkpoint.get("hyper_parameters"), dict)
+            else {}
+        )
+        saved_max_lr = (
+            saved_training_args.get("max_lr")
+            if isinstance(saved_training_args, dict)
+            else getattr(saved_training_args, "max_lr", None)
+        )
+        override_lr = saved_max_lr is not None and saved_max_lr != lr
 
         if "optimizer_states" in checkpoint:
             for state in checkpoint["optimizer_states"]:
-                for group in state["param_groups"]:
-                    group["lr"] = lr
-                    if group.get("weight_decay", 0.0) != 0.0:
+                param_groups = state["param_groups"]
+                has_excluded_group = len(param_groups) > 1
+                for group in param_groups:
+                    if override_lr:
+                        group["lr"] = lr
+                    if not has_excluded_group or group.get("weight_decay", 0.0) != 0.0:
                         group["weight_decay"] = weight_decay
-        if "lr_schedulers" in checkpoint:
+        if override_lr and "lr_schedulers" in checkpoint:
             for scheduler in checkpoint["lr_schedulers"]:
                 scheduler["max_lr"] = lr
                 scheduler["base_lrs"] = [lr] * len(scheduler["base_lrs"])
@@ -1970,8 +1982,10 @@ class Boltz(LightningModule):
                     skipped_mismatch_keys.add(k)
                     is_changed = True
 
-            if is_changed:
-                checkpoint.pop("optimizer_states", None)
+            if is_changed and "optimizer_states" in checkpoint:
+                # Keep the key as an empty list so Lightning's restore_optimizers
+                # skips mismatched optimizer states cleanly instead of raising KeyError.
+                checkpoint["optimizer_states"] = []
 
         self._last_loaded_state_keys = (
             set(checkpoint["state_dict"].keys()) - skipped_mismatch_keys

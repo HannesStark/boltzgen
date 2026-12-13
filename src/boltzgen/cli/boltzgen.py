@@ -370,8 +370,8 @@ def add_configure_arguments(
     p.add_argument(
         "--filter_biased",
         choices=["true", "false"],
-        help="Remove amino-acid composition outliers (default caps on ALA/GLY/GLU/LEU/VAL). Default: %(default)s.",
-        default="true",
+        help="Remove amino-acid composition outliers (default caps on ALA/GLY/GLU/LEU/VAL). Default: true.",
+        default=None,
     )
     p.add_argument(
         "--metrics_override",
@@ -1314,6 +1314,13 @@ class BinderDesignPipeline:
         def _step_enabled(step_name: str) -> bool:
             return enabled_steps is None or step_name in enabled_steps
 
+        def _has_checkpoint_override(step_name: str) -> bool:
+            return any(
+                arg.split("=", 1)[0].strip() == "checkpoint"
+                for arg in config_args_by_step.get(step_name, [])
+                if "=" in arg
+            )
+
         devices = (
             args.devices if args.devices is not None else max(1, torch.cuda.device_count())
         )
@@ -1331,9 +1338,14 @@ class BinderDesignPipeline:
         print(f"Using diffusion batch size: {diffusion_batch_size}")
         print(f"Number of diffusion batches: {num_batches}")
 
-        # Configure design checkpoint arguments only when design step is enabled.
+        # Configure design checkpoint arguments only when design step is enabled
+        # and the user has not explicitly supplied a step-level checkpoint override.
         checkpoint_args = []
-        if not args.only_inverse_fold and _step_enabled("design"):
+        if (
+            not args.only_inverse_fold
+            and _step_enabled("design")
+            and not _has_checkpoint_override("design")
+        ):
             # First checkpoint is specified differently than others.
             first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
             checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
@@ -1387,14 +1399,24 @@ class BinderDesignPipeline:
             ]
             restriction = f"[{', '.join(exclude_residues)}]"
             if use_solublempnn:
-                inverse_fold_model_args = [
-                    f"checkpoint={get_artifact_path(args, args.solublempnn_checkpoint)}",
+                inverse_fold_model_args = (
+                    []
+                    if _has_checkpoint_override("inverse_folding")
+                    else [
+                        f"checkpoint={get_artifact_path(args, args.solublempnn_checkpoint)}"
+                    ]
+                ) + [
                     f"sampling_temperature={args.solublempnn_sampling_temperature}",
                     f"inverse_fold_restriction={restriction}",
                 ]
             else:
-                inverse_fold_model_args = [
-                    f"checkpoint={get_artifact_path(args, args.inverse_fold_checkpoint)}",
+                inverse_fold_model_args = (
+                    []
+                    if _has_checkpoint_override("inverse_folding")
+                    else [
+                        f"checkpoint={get_artifact_path(args, args.inverse_fold_checkpoint)}"
+                    ]
+                ) + [
                     f"override.use_kernels={use_kernels}",
                     f"override.inverse_fold_args.inverse_fold_restriction={restriction}",
                 ]
@@ -1488,12 +1510,28 @@ class BinderDesignPipeline:
 
         # Folding
         input_dir = output_dir
+        do_design_folding = protocol in ["protein-anything", "protein-small_molecule"]
+        need_folding_default_ckpt = (
+            _step_enabled("folding") and not _has_checkpoint_override("folding")
+        )
+        need_design_folding_default_ckpt = (
+            do_design_folding
+            and _step_enabled("design_folding")
+            and not _has_checkpoint_override("design_folding")
+        )
+        resolved_folding_ckpt = (
+            get_artifact_path(args, args.folding_checkpoint)
+            if (need_folding_default_ckpt or need_design_folding_default_ckpt)
+            else None
+        )
         folding_ckpt_args = (
-            [f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}"]
-            if _step_enabled("folding") or (
-                protocol in ["protein-anything", "protein-small_molecule"]
-                and _step_enabled("design_folding")
-            )
+            [f"checkpoint={resolved_folding_ckpt}"]
+            if need_folding_default_ckpt
+            else []
+        )
+        design_folding_ckpt_args = (
+            [f"checkpoint={resolved_folding_ckpt}"]
+            if need_design_folding_default_ckpt
             else []
         )
         self.steps.append(
@@ -1517,7 +1555,6 @@ class BinderDesignPipeline:
 
         # Design folding
         input_dir = output_dir
-        do_design_folding = protocol in ["protein-anything", "protein-small_molecule"]
         if do_design_folding:
             self.steps.append(
                 PipelineStep(
@@ -1535,7 +1572,7 @@ class BinderDesignPipeline:
                         f"writer.designfolding=True",
                         f"data.cfg.return_designfolding=True",
                     ]
-                    + folding_ckpt_args
+                    + design_folding_ckpt_args
                     + config_args_by_step["design_folding"],
                 )
             )
@@ -1545,7 +1582,7 @@ class BinderDesignPipeline:
         if use_affinity:
             affinity_ckpt_args = (
                 [f"checkpoint={get_artifact_path(args, args.affinity_checkpoint)}"]
-                if _step_enabled("affinity")
+                if _step_enabled("affinity") and not _has_checkpoint_override("affinity")
                 else []
             )
             self.steps.append(

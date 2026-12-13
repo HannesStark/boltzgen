@@ -5,7 +5,12 @@ from collections import defaultdict
 import gemmi
 
 from boltzgen.data import const
-from boltzgen.data.data import Structure, elem_from_name
+from boltzgen.data.data import (
+    Structure,
+    elem_from_name,
+    is_fake_or_mask_atom_name,
+    map_chain_names_unique,
+)
 
 
 def _create_gemmi_model(model_num: int) -> gemmi.Model:
@@ -60,26 +65,10 @@ def to_mmcif(
     chain_to_entity_id = {}
     entity_key_to_id = {}
     entity_counter = 1
-    chain_names = [re.sub(r"\d+", "", c["name"]) for c in structure.chains]
-    chain_id_pool = (
-        list(reversed(string.ascii_uppercase))
-        + list(reversed(string.digits))
-        + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
-    )
-    used_names = []
-    old_to_new_chainid = {}
+    old_to_new_chainid = map_chain_names_unique(structure.chains, strip_digits=True)
     for chain in structure.chains:
         old_chainid = chain["name"].item()
-
-        new_chainid = re.sub(r"\d+", "", old_chainid)
-        if not new_chainid or new_chainid in used_names:
-            # Find next unused chain ID from the pool
-            for candidate in chain_id_pool:
-                if candidate not in chain_names and candidate not in used_names:
-                    new_chainid = candidate
-                    break
-        old_to_new_chainid[old_chainid] = new_chainid
-        used_names.append(new_chainid)
+        new_chainid = old_to_new_chainid[old_chainid]
 
         residues = structure.residues[
             chain["res_idx"] : chain["res_idx"] + chain["res_num"]
@@ -170,13 +159,8 @@ def to_mmcif(
                 element = elem_from_name(atom_name, res_name)
 
                 # Skip fake/mask atoms on polymer residues without colliding with real ligand atoms.
-                if (
-                    not write_fake_atoms
-                    and chain["mol_type"] != const.chain_type_ids["NONPOLYMER"]
-                    and re.fullmatch(
-                        rf"(?:{const.fake_element.upper()}|{const.mask_element.upper()})\d+",
-                        atom_name.upper(),
-                    )
+                if not write_fake_atoms and is_fake_or_mask_atom_name(
+                    atom_name, int(chain["mol_type"])
                 ):
                     assert (
                         element == const.fake_element or element == const.mask_element

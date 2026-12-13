@@ -208,7 +208,7 @@ class FoldingWriter(BasePredictionWriter):
                 "token_level_confidence",
                 "coords_traj",
                 "x0_coords_traj",
-            ):
+            ) or isinstance(prediction[k], dict):
                 continue
             else:
                 prediction_out[k] = prediction[k][0]
