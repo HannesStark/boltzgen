@@ -40,8 +40,21 @@ _CFG_HIGH_SMEM = {
     "BD_SEG": 256,
     "STAGES": None,
 }
-# Fits comfortably inside 99 KiB opt-in SMEM (sm_86/sm_89/sm_120) in both BF16 and TF32/IEEE.
-_CFG_LOW_SMEM = {
+# Tuned for 99 KiB opt-in SMEM GPUs (sm_86/sm_89/sm_120).
+# Measured on L4 (sm_89) and RTX PRO 4500 Blackwell (sm_120):
+# - BF16: BM=64, BC=32, STAGES=1 fits in 99 KiB and is 42-49% faster than BM=64/BC=64.
+# - TF32/IEEE: BM=32, BC=32, STAGES=2 avoids the 131 KiB SMEM overflow of BM=64/BC=64.
+_CFG_LOW_SMEM_BF16 = {
+    "BM_A": 64,
+    "WARPS_A": 4,
+    "BM_C": 64,
+    "BC": 32,
+    "WARPS_C": 4,
+    "WARPS_B": 2,
+    "BD_SEG": 256,
+    "STAGES": 1,
+}
+_CFG_LOW_SMEM_FP32 = {
     "BM_A": 32,
     "WARPS_A": 4,
     "BM_C": 32,
@@ -49,13 +62,16 @@ _CFG_LOW_SMEM = {
     "WARPS_C": 4,
     "WARPS_B": 2,
     "BD_SEG": 256,
-    "STAGES": 1,
+    "STAGES": 2,
 }
+_CFG_LOW_SMEM = _CFG_LOW_SMEM_FP32
 _CFG = _CFG_HIGH_SMEM
 
 
-def _atom_cfg(device: torch.device) -> dict:
-    return _CFG_LOW_SMEM if detect_gpu_profile(device).low_smem else _CFG_HIGH_SMEM
+def _atom_cfg(device: torch.device, prec: str = "bf16") -> dict:
+    if not detect_gpu_profile(device).low_smem:
+        return _CFG_HIGH_SMEM
+    return _CFG_LOW_SMEM_BF16 if prec == "bf16" else _CFG_LOW_SMEM_FP32
 
 if triton_available():
     import triton
@@ -820,7 +836,7 @@ def fused_atom_encoder(
     prec = pack.prec
     PREC, LOWP = _prec_args(prec)
     dev = r_noisy.device
-    cfg = _atom_cfg(dev)
+    cfg = _atom_cfg(dev, prec)
     stage_kw = {"num_stages": cfg["STAGES"]} if cfg["STAGES"] is not None else {}
     act = torch.bfloat16 if prec == "bf16" else torch.float32
 
@@ -955,7 +971,7 @@ def fused_atom_decoder(
     prec = pack.prec
     PREC, LOWP = _prec_args(prec)
     dev = a.device
-    cfg = _atom_cfg(dev)
+    cfg = _atom_cfg(dev, prec)
     stage_kw = {"num_stages": cfg["STAGES"]} if cfg["STAGES"] is not None else {}
     act = torch.bfloat16 if prec == "bf16" else torch.float32
 

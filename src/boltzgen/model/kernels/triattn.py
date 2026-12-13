@@ -62,10 +62,10 @@ _CONFIG_TABLE_LOW_SMEM: Dict[str, Dict[int, Dict[str, int]]] = {
         128: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
     },
     "fp32": {
-        16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
-        32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
-        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
-        128: dict(BLOCK_M=32, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
+        16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=2, ORDER=0),
+        32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=2, ORDER=0),
+        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=2, ORDER=0),
+        128: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=2, ORDER=0),
     },
 }
 _CONFIG_BY_CC: Dict[Tuple[int, int], Dict[str, Dict[int, Dict[str, int]]]] = {
@@ -73,6 +73,21 @@ _CONFIG_BY_CC: Dict[Tuple[int, int], Dict[str, Dict[int, Dict[str, int]]]] = {
         "16bit": {
             32: dict(BLOCK_M=64, BLOCK_N=64, ROWS=1, num_warps=4, num_stages=3, ORDER=0),
             16: dict(BLOCK_M=64, BLOCK_N=64, ROWS=1, num_warps=4, num_stages=2, ORDER=0),
+        }
+    },
+    # Measured on NVIDIA A10G (sm_86, 99 KiB SMEM); D=32 uses stages=2 for SK < 200.
+    (8, 6): {
+        "16bit": {
+            32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
+        }
+    },
+    # Measured on NVIDIA L4 (sm_89, 99 KiB SMEM); D=32 switches to stages=2 for SK > 256.
+    (8, 9): {
+        "16bit": {
+            16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
+            32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
+            64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
+            128: dict(BLOCK_M=64, BLOCK_N=64, ROWS=1, num_warps=4, num_stages=2, ORDER=0),
         }
     },
     (10, 0): {
@@ -94,6 +109,15 @@ _CONFIG_BY_CC: Dict[Tuple[int, int], Dict[str, Dict[int, Dict[str, int]]]] = {
             32: dict(BLOCK_M=128, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
             16: dict(BLOCK_M=128, BLOCK_N=64, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
         },
+    },
+    # Measured on NVIDIA RTX PRO 4500 Blackwell (sm_120, 99 KiB SMEM).
+    (12, 0): {
+        "16bit": {
+            16: dict(BLOCK_M=128, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
+            32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0),
+            64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=2, ORDER=0),
+            128: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=2, ORDER=0),
+        }
     },
 }
 
@@ -786,14 +810,37 @@ def _ensure_dims(t: torch.Tensor, n: int) -> torch.Tensor:
     return t
 
 
-def _pick_config(D: int, dtype: torch.dtype, device: torch.device) -> Dict[str, int]:
+def _pick_config(
+    D: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    seq_k: Optional[int] = None,
+) -> Dict[str, int]:
     dclass = "fp32" if dtype == torch.float32 else "16bit"
     if _USE_SAFE_SETTINGS:
         return dict(_SAFE_SINGLE_STAGE[dclass][D])
     profile = detect_gpu_profile(device)
     by_cc = _CONFIG_BY_CC.get(profile.cc, {}).get(dclass, {})
     if D in by_cc:
-        return dict(by_cc[D])
+        cfg = dict(by_cc[D])
+        if (
+            profile.cc == (8, 6)
+            and dclass == "16bit"
+            and D == 32
+            and seq_k is not None
+            and seq_k < 200
+        ):
+            cfg["num_stages"] = 2
+        elif (
+            profile.cc == (8, 9)
+            and dclass == "16bit"
+            and D == 32
+            and seq_k is not None
+            and seq_k > 256
+        ):
+            cfg["num_stages"] = 2
+        return cfg
     if profile.low_smem:
         return dict(_CONFIG_TABLE_LOW_SMEM[dclass][D])
     if dtype == torch.float32:
@@ -904,7 +951,7 @@ def flash_triangle_attention(
         smb = smi = smk = 0
         has_mask = False
 
-    cfg = _pick_config(D, q.dtype, q.device)
+    cfg = _pick_config(D, q.dtype, q.device, seq_k=SK)
     want16 = q.dtype != torch.float32 and SK >= 256
 
     SKp = -(-SK // 16) * 16

@@ -204,10 +204,11 @@ def gpu_profile_from_specs(
     else:
         diffusion_prec = "bf16" if bf16_ok else "tf32"
 
-    # VRAM tiers (thresholds use GiB so 22.35 GiB AWS L4/A10G land in std-vram):
+    # VRAM tiers (thresholds use GiB so 22.0-22.4 GiB L4/A10G land in std-vram
+    # and 31.4 GiB RTX 5090 / RTX PRO 4500 land in mid-vram):
     # - >= 60 GiB: H200, H100, A100-80G, B200, RTX PRO 6000 (96 GiB)
-    # - 36-59 GiB: A100-40G, L40S (48 GiB), A40 (48 GiB), RTX 6000 Ada
-    # - 20-35 GiB: L4 (24 GB), A10G (24 GB), RTX 3090/4090 (24 GB), RTX 5090 (32 GB)
+    # - 29-59 GiB: A100-40G, L40S/A40 (48 GiB), RTX 6000 Ada, RTX 5090 / PRO 4500 (32 GiB)
+    # - 20-28 GiB: L4 (24 GB), A10G (24 GB), RTX 3090/4090 (24 GB)
     # - < 20 GiB:  T4 (16 GB), RTX 4070/4080 (12-16 GB), RTX 3080
     if vram_gb >= 60.0:
         vram_tier = "high-vram"
@@ -216,7 +217,7 @@ def gpu_profile_from_specs(
         esm_trunk = 0 if (is_rocm or cuda_graphs_off) else 256
         esm_diff = 0 if (is_rocm or cuda_graphs_off) else 1024
         esm_persist = not (is_rocm or cuda_graphs_off)
-    elif vram_gb >= 36.0:
+    elif vram_gb >= 29.0:
         vram_tier = "mid-vram"
         pf_graphs = 1 if (triton_supported and not cuda_graphs_off) else 0
         diff_graph = bool(triton_supported and not cuda_graphs_off)
@@ -228,7 +229,7 @@ def gpu_profile_from_specs(
         pf_graphs = 0
         diff_graph = bool(triton_supported and not cuda_graphs_off)
         esm_trunk = 0 if (is_rocm or cuda_graphs_off) else 256
-        esm_diff = 0 if (is_rocm or cuda_graphs_off) else 256
+        esm_diff = 0 if (is_rocm or cuda_graphs_off) else 512
         esm_persist = False
     else:
         vram_tier = "low-vram"

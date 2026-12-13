@@ -454,11 +454,42 @@ def _nw(dim: int) -> int:
 
 
 def _flash_cfg(
-    seq_len: int, prec: str, *, low_smem: bool = False
+    seq_len: int,
+    prec: str,
+    *,
+    low_smem: bool = False,
+    cc: Optional[tuple[int, int]] = None,
 ) -> tuple[int, int, int, int]:
     if low_smem:
         if prec == "ieee":
             return (64, 32, 4, 1)
+        if cc == (8, 6):
+            # Measured on NVIDIA A10G (sm_86, 99 KiB SMEM).
+            if prec == "tf32":
+                return (32, 32, 2, 2) if seq_len <= 256 else (64, 32, 4, 2)
+            if seq_len <= 256:
+                return (32, 64, 2, 2)
+            if seq_len <= 512:
+                return (64, 128, 4, 1)
+            return (64, 32, 4, 1)
+        if cc == (8, 9):
+            # Measured on NVIDIA L4 (sm_89, 99 KiB SMEM).
+            if prec == "tf32":
+                return (64, 32, 4, 2)
+            if seq_len <= 256:
+                return (64, 128, 4, 1)
+            if seq_len <= 512:
+                return (64, 64, 4, 1)
+            return (64, 64, 4, 2)
+        if cc is not None and cc[0] >= 12:
+            # Measured on NVIDIA RTX PRO 4500 Blackwell (sm_120, 99 KiB SMEM).
+            if prec == "tf32":
+                return (32, 64, 2, 1) if seq_len <= 256 else (64, 32, 4, 2)
+            if seq_len <= 256:
+                return (32, 32, 2, 2)
+            if seq_len <= 512:
+                return (64, 128, 4, 2)
+            return (64, 64, 4, 2)
         if seq_len <= 512:
             return (32, 64, 2, 2 if prec == "bf16" else 1)
         if prec == "bf16":
@@ -815,8 +846,10 @@ def fused_dit_forward(
             num_warps=nw_d,
         )
 
-    low_smem = detect_gpu_profile(x.device).low_smem
-    BQ, BKV, nw_attn, ns_attn = _flash_cfg(N, prec, low_smem=low_smem)
+    profile = detect_gpu_profile(x.device)
+    BQ, BKV, nw_attn, ns_attn = _flash_cfg(
+        N, prec, low_smem=profile.low_smem, cc=profile.cc
+    )
     PREC = 3 if prec == "bf16" else (1 if prec == "tf32" else 0)
     HID = weights.HID
     grid_attn = (triton.cdiv(N, BQ), weights.H, Bm)

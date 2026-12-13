@@ -271,11 +271,65 @@ def _attention(
 
 logger = logging.getLogger(__name__)
 _FLASH_TRIATTN_DISABLED = False
+_CUEQ_SM120_TRIATTN_DISABLED = False
+_CUEQ_SM120_MIN_SEQ_K = 200
+
+
+def _prefer_cueq_sm120_triattn(
+    q: torch.Tensor, k: torch.Tensor
+) -> Optional[torch.dtype]:
+    """Return target 16-bit dtype when cuEq SM120f beats Triton on Blackwell sm_120+."""
+    if _CUEQ_SM120_TRIATTN_DISABLED or torch.is_grad_enabled() or not q.is_cuda:
+        return None
+    from boltzgen.model.kernels import detect_gpu_profile, fast_kernels_disabled
+
+    if fast_kernels_disabled():
+        return None
+    profile = detect_gpu_profile(q.device)
+    if profile.is_rocm or profile.cc[0] < 12:
+        return None
+    eff_dt = (
+        torch.get_autocast_dtype("cuda")
+        if torch.is_autocast_enabled("cuda")
+        else q.dtype
+    )
+    if eff_dt not in (torch.bfloat16, torch.float16):
+        return None
+    if (
+        q.dim() < 4
+        or k.dim() != q.dim()
+        or q.shape[-1] not in (32, 64, 128)
+        or k.shape[-2] < _CUEQ_SM120_MIN_SEQ_K
+    ):
+        return None
+    return eff_dt
 
 
 @torch.compiler.disable
 def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
-    global _FLASH_TRIATTN_DISABLED
+    global _FLASH_TRIATTN_DISABLED, _CUEQ_SM120_TRIATTN_DISABLED
+    sm120_dt = _prefer_cueq_sm120_triattn(q, k)
+    if sm120_dt is not None:
+        try:
+            from cuequivariance_torch.primitives.triangle import triangle_attention
+
+            q_c = q if q.dtype == sm120_dt else q.to(sm120_dt)
+            k_c = k if k.dtype == sm120_dt else k.to(sm120_dt)
+            v_c = v if v.dtype == sm120_dt else v.to(sm120_dt)
+            b_c = tri_bias if tri_bias.dtype == sm120_dt else tri_bias.to(sm120_dt)
+            return triangle_attention(q_c, k_c, v_c, b_c, mask=mask, scale=scale)
+        except Exception as exc:  # noqa: BLE001
+            if (
+                isinstance(exc, torch.cuda.OutOfMemoryError)
+                or "out of memory" in str(exc).lower()
+            ):
+                raise
+            if not isinstance(exc, (ValueError, NotImplementedError)):
+                _CUEQ_SM120_TRIATTN_DISABLED = True
+                logger.warning(
+                    "cuEquivariance SM120f triangle attention unavailable; falling back to Triton: %s",
+                    exc,
+                )
     if not _FLASH_TRIATTN_DISABLED:
         from boltzgen.model.kernels.triattn import (
             flash_triangle_attention,

@@ -1013,6 +1013,7 @@ def test_boltz_fast_meta_checkpoint_load_and_cow_safety(tmp_path: Path) -> None:
 def test_cuda_triton_kernels_parity_and_invalidation() -> None:
     import torch.nn.functional as F
 
+    from boltzgen.model.kernels import supports_triton_cuda
     from boltzgen.model.kernels.atom import (
         gather_keys,
         get_packed_atom_weights,
@@ -1030,6 +1031,8 @@ def test_cuda_triton_kernels_parity_and_invalidation() -> None:
     from boltzgen.model.modules.diffusion import AtomDiffusion, DiffusionTransformer
 
     device = torch.device("cuda")
+    if not supports_triton_cuda(device, min_cc=8):
+        pytest.skip("Ampere+ CUDA with Triton required")
     torch.manual_seed(0)
 
     # Kabsch proper rotation on reflection
@@ -1309,9 +1312,20 @@ def test_gpu_profile_from_specs_all_architectures() -> None:
     assert l4.diffusion_use_cuda_graph is True
     assert l4.pairformer_max_graphs == 0
     assert l4.esmfold2_trunk_max_tokens == 256
-    assert l4.esmfold2_diffusion_max_tokens == 256
+    assert l4.esmfold2_diffusion_max_tokens == 512
     assert l4.esmfold2_persist_trunk is False
     assert l4.tier == "ada-std-vram"
+
+    # 32 GB Blackwell GPUs (RTX 5090 / RTX PRO 4500, ~31.4 GiB) land in mid-vram.
+    rtx4500 = gpu_profile_from_specs(
+        "NVIDIA RTX PRO 4500 Blackwell", (12, 0), int(31.4 * GiB), 99 * KiB
+    )
+    assert rtx4500.triton_supported is True
+    assert rtx4500.low_smem is True
+    assert rtx4500.pairformer_max_graphs == 1
+    assert rtx4500.esmfold2_diffusion_max_tokens == 512
+    assert rtx4500.esmfold2_persist_trunk is True
+    assert rtx4500.tier == "blackwell-ws-mid-vram"
 
     rtx6000 = gpu_profile_from_specs(
         "NVIDIA RTX PRO 6000 Blackwell", (12, 0), 96 * GiB, 99 * KiB
@@ -1399,28 +1413,58 @@ def test_smem_adaptive_kernel_configs(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_a100 = tri_mod._pick_config(32, torch.bfloat16, dummy_dev)
     assert cfg_a100["BLOCK_N"] == 64 and cfg_a100["ROWS"] == 1
 
-    for low_prof in (l4, rtx6000):
-        monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev, p=low_prof: p)
-        assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev)["num_stages"] == 2
-        assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["num_stages"] == 1
-        assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["BLOCK_N"] == 32
-        assert tri_mod._pick_config(32, torch.float32, dummy_dev)["num_stages"] == 1
+    a10g = gpu_profile_from_specs("A10G", (8, 6), 24 * GiB, 99 * KiB)
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: a10g)
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev, seq_k=128)["num_stages"] == 2
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev, seq_k=256)["num_stages"] == 3
+    assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["num_stages"] == 1
+    assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["BLOCK_N"] == 32
+    assert tri_mod._pick_config(32, torch.float32, dummy_dev)["num_stages"] == 2
+    assert tri_mod._pick_config(128, torch.float32, dummy_dev)["BLOCK_M"] == 64
 
-    # DiT flash attention tiles
+    # Ada sm_89 (L4/4090/L40S): N-aware stages for D=32 16-bit and measured D=64/128 tiles.
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: l4)
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev, seq_k=256)["num_stages"] == 3
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev, seq_k=384)["num_stages"] == 2
+    assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["num_stages"] == 3
+    assert tri_mod._pick_config(128, torch.bfloat16, dummy_dev)["BLOCK_N"] == 64
+
+    # Blackwell sm_120 (RTX 5090 / PRO 4500 / PRO 6000): measured tiles.
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: rtx6000)
+    assert tri_mod._pick_config(16, torch.bfloat16, dummy_dev)["BLOCK_M"] == 128
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev)["num_stages"] == 3
+    assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["num_stages"] == 2
+
+    # DiT flash attention tiles (high-SMEM, generic low-SMEM, sm_86, sm_89, sm_120)
     assert dit_mod._flash_cfg(1024, "tf32", low_smem=False) == (64, 128, 4, 1)
     assert dit_mod._flash_cfg(1024, "tf32", low_smem=True) == (64, 64, 4, 1)
     assert dit_mod._flash_cfg(256, "ieee", low_smem=True) == (64, 32, 4, 1)
     assert dit_mod._flash_cfg(1024, "bf16", low_smem=True) == (64, 128, 4, 1)
+    assert dit_mod._flash_cfg(160, "bf16", low_smem=True, cc=(8, 6)) == (32, 64, 2, 2)
+    assert dit_mod._flash_cfg(384, "bf16", low_smem=True, cc=(8, 6)) == (64, 128, 4, 1)
+    assert dit_mod._flash_cfg(640, "bf16", low_smem=True, cc=(8, 6)) == (64, 32, 4, 1)
+    assert dit_mod._flash_cfg(160, "tf32", low_smem=True, cc=(8, 6)) == (32, 32, 2, 2)
+    assert dit_mod._flash_cfg(384, "tf32", low_smem=True, cc=(8, 6)) == (64, 32, 4, 2)
+    assert dit_mod._flash_cfg(160, "bf16", low_smem=True, cc=(8, 9)) == (64, 128, 4, 1)
+    assert dit_mod._flash_cfg(384, "bf16", low_smem=True, cc=(8, 9)) == (64, 64, 4, 1)
+    assert dit_mod._flash_cfg(640, "tf32", low_smem=True, cc=(8, 9)) == (64, 32, 4, 2)
+    assert dit_mod._flash_cfg(160, "bf16", low_smem=True, cc=(12, 0)) == (32, 32, 2, 2)
+    assert dit_mod._flash_cfg(384, "bf16", low_smem=True, cc=(12, 0)) == (64, 128, 4, 2)
+    assert dit_mod._flash_cfg(384, "tf32", low_smem=True, cc=(12, 0)) == (64, 32, 4, 2)
 
-    # Atom tiles
+    # Atom tiles: high-SMEM unchanged; low-SMEM splits BF16 (64/32/s1) vs TF32 (32/32/s2).
     monkeypatch.setattr(atom_mod, "detect_gpu_profile", lambda dev: h200)
-    assert atom_mod._atom_cfg(dummy_dev)["BM_A"] == 64
-    assert atom_mod._atom_cfg(dummy_dev)["STAGES"] is None
+    assert atom_mod._atom_cfg(dummy_dev, "bf16")["BM_A"] == 64
+    assert atom_mod._atom_cfg(dummy_dev, "tf32")["BC"] == 64
+    assert atom_mod._atom_cfg(dummy_dev, "bf16")["STAGES"] is None
     monkeypatch.setattr(atom_mod, "detect_gpu_profile", lambda dev: l4)
-    assert atom_mod._atom_cfg(dummy_dev)["BM_A"] == 32
-    assert atom_mod._atom_cfg(dummy_dev)["BM_C"] == 32
-    assert atom_mod._atom_cfg(dummy_dev)["BC"] == 32
-    assert atom_mod._atom_cfg(dummy_dev)["STAGES"] == 1
+    assert atom_mod._atom_cfg(dummy_dev, "bf16")["BM_A"] == 64
+    assert atom_mod._atom_cfg(dummy_dev, "bf16")["BC"] == 32
+    assert atom_mod._atom_cfg(dummy_dev, "bf16")["STAGES"] == 1
+    assert atom_mod._atom_cfg(dummy_dev, "tf32")["BM_A"] == 32
+    assert atom_mod._atom_cfg(dummy_dev, "tf32")["BM_C"] == 32
+    assert atom_mod._atom_cfg(dummy_dev, "tf32")["BC"] == 32
+    assert atom_mod._atom_cfg(dummy_dev, "tf32")["STAGES"] == 2
 
 
 def test_kernel_triangular_attn_triton_error_fallback(
@@ -1487,6 +1531,95 @@ def test_kernel_triangular_attn_triton_error_fallback(
     assert prim._FLASH_TRIATTN_DISABLED is False
 
 
+def test_blackwell_sm120_cueq_triattn_dispatch_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blackwell sm_120+ must route large 16-bit triattn to cuEq and fall back cleanly."""
+    import sys
+    import types
+
+    from boltzgen.model import kernels as kernels_mod
+    from boltzgen.model.kernels import gpu_profile_from_specs
+    from boltzgen.model.kernels import triattn as tri_mod
+    from boltzgen.model.layers.triangular_attention import primitives as prim
+
+    GiB, KiB = 1024**3, 1024
+    sm120 = gpu_profile_from_specs("RTX PRO 4500", (12, 0), int(31.4 * GiB), 99 * KiB)
+    l4 = gpu_profile_from_specs("L4", (8, 9), 24 * GiB, 99 * KiB)
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.dtype = dtype
+
+        def dim(self):
+            return len(self.shape)
+
+        def to(self, dt):
+            return _FakeCudaTensor(self.shape, dt)
+
+    monkeypatch.setattr(prim, "_CUEQ_SM120_TRIATTN_DISABLED", False)
+    monkeypatch.setattr(prim, "_FLASH_TRIATTN_DISABLED", False)
+    monkeypatch.setattr(kernels_mod, "fast_kernels_disabled", lambda: False)
+    monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: sm120)
+
+    # Short seq (SK=128) stays on Triton; large seq (SK=256) picks cuEq SM120f in inference only.
+    q_short = _FakeCudaTensor((1, 128, 4, 128, 32), torch.bfloat16)
+    q_long = _FakeCudaTensor((1, 256, 4, 256, 32), torch.bfloat16)
+    b_fp32 = _FakeCudaTensor((1, 1, 4, 256, 256), torch.float32)
+    assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None  # grad enabled
+    with torch.no_grad():
+        assert prim._prefer_cueq_sm120_triattn(q_short, q_short) is None
+        assert prim._prefer_cueq_sm120_triattn(q_long, q_long) == torch.bfloat16
+
+        # Non-Blackwell (Ada L4) stays on Triton even at SK=256.
+        monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: l4)
+        assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None
+
+        # Verify cuEq SM120f receives bias cast to bf16 and Triton is skipped.
+        monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: sm120)
+        seen = {}
+        fake_tri = types.ModuleType("cuequivariance_torch.primitives.triangle")
+
+        def fake_cueq(q, k, v, bias, mask=None, scale=None):
+            seen["bias_dtype"] = bias.dtype
+            return "cueq-ok"
+
+        fake_tri.triangle_attention = fake_cueq
+        fake_prims = types.ModuleType("cuequivariance_torch.primitives")
+        fake_prims.triangle = fake_tri
+        fake_pkg = types.ModuleType("cuequivariance_torch")
+        fake_pkg.primitives = fake_prims
+        monkeypatch.setitem(sys.modules, "cuequivariance_torch", fake_pkg)
+        monkeypatch.setitem(sys.modules, "cuequivariance_torch.primitives", fake_prims)
+        monkeypatch.setitem(
+            sys.modules, "cuequivariance_torch.primitives.triangle", fake_tri
+        )
+        monkeypatch.setattr(tri_mod, "flash_triattn_supported", lambda *a, **kw: True)
+        monkeypatch.setattr(
+            tri_mod, "flash_triangle_attention", lambda *a, **kw: "triton-ok"
+        )
+        assert (
+            prim.kernel_triangular_attn(q_long, q_long, q_long, b_fp32, None, 0.1)
+            == "cueq-ok"
+        )
+        assert seen["bias_dtype"] == torch.bfloat16
+
+        # Non-OOM runtime error in cuEq disables SM120f fast-path and falls back to Triton.
+        def boom_cueq(*a, **kw):
+            raise RuntimeError("unsupported SM120f config")
+
+        fake_tri.triangle_attention = boom_cueq
+        assert (
+            prim.kernel_triangular_attn(q_long, q_long, q_long, b_fp32, None, 0.1)
+            == "triton-ok"
+        )
+        assert prim._CUEQ_SM120_TRIATTN_DISABLED is True
+
+
 def test_esmfold2_gpu_limits_and_oom_graph_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1527,10 +1660,18 @@ def test_esmfold2_gpu_limits_and_oom_graph_fallback(
         _DummyCudaModel(), "auto", requested_persist=True
     ) == (256, 512, True)
 
+    _with_vram(31.4)  # RTX 5090 / RTX PRO 4500 32 GB
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "auto", requested_persist=True
+    ) == (256, 512, True)
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "fused", requested_persist=True
+    ) == (512, 512, True)
+
     _with_vram(22.35)  # L4 24 GB
     assert accel_mod._esmfold2_gpu_limits(
         _DummyCudaModel(), "fused", requested_persist=True
-    ) == (256, 256, False)
+    ) == (256, 512, False)
 
     _with_vram(16.0)
     assert accel_mod._esmfold2_gpu_limits(

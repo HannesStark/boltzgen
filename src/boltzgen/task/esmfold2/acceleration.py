@@ -80,10 +80,10 @@ def _esmfold2_gpu_limits(
 
     if vram_gb >= 60.0:
         return (default_trunk, 1024, requested_persist)
-    if vram_gb >= 36.0:
+    if vram_gb >= 29.0:
         return (default_trunk, 512, requested_persist)
     if vram_gb >= 20.0:
-        return (256, 256, False)
+        return (256, 512, False)
     return (0, 0, False)
 
 
@@ -113,8 +113,8 @@ def acceleration_context(
         )
     # Adapt graph token ceilings and trunk persistence to detected GPU VRAM:
     # - >= 60 GiB: trunk <= 512 (fused) / 256 (auto), diffusion <= 1024, persist trunk
-    # - 36-59 GiB: diffusion <= 512, persist trunk
-    # - 20-35 GiB (L4 / 4090 / A10G): trunk <= 256, diffusion <= 256, no trunk persistence
+    # - 29-59 GiB (32-48 GB: RTX 5090/PRO 4500, A100-40G, L40S): diffusion <= 512, persist trunk
+    # - 20-28 GiB (24 GB: L4, A10G, RTX 4090/3090): trunk <= 256, diffusion <= 512, no trunk persistence
     # - < 20 GiB: graphs off (attention mask caching and async I/O remain active)
     trunk_max_tokens, diffusion_max_tokens, persist_trunk = _esmfold2_gpu_limits(
         model, mode, requested_persist=persist_across_requests
