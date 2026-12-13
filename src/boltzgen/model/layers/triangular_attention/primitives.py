@@ -282,10 +282,13 @@ def _cueq_has_sm120f_support() -> bool:
     global _CUEQ_SM120F_SUPPORT
     if _CUEQ_SM120F_SUPPORT is None:
         try:
-            from cuequivariance_ops_torch import triangle_attention as _cueq_ops
+            import importlib
 
+            cueq_mod = importlib.import_module(
+                "cuequivariance_ops_torch.triangle_attention"
+            )
             _CUEQ_SM120F_SUPPORT = bool(
-                getattr(_cueq_ops, "_HAS_SM120F_SUPPORT", False)
+                getattr(cueq_mod, "_HAS_SM120F_SUPPORT", False)
             )
         except Exception:  # noqa: BLE001
             _CUEQ_SM120F_SUPPORT = False
@@ -332,11 +335,18 @@ def _prefer_cueq_sm120_triattn(
 
 
 def _fallback_pytorch_triattn(q, k, v, tri_bias, mask, scale):
+    if mask is not None and torch.float16 in (q.dtype, k.dtype, tri_bias.dtype):
+        # Compute masked FP32 logits so -1e9 never overflows FP16 to -inf -> NaN,
+        # and apply the mask after tri_bias so large bias values cannot override masked keys.
+        a = torch.matmul((q * scale).float(), permute_final_dims(k.float(), (1, 0)))
+        a = a + tri_bias.float()
+        a = a.masked_fill(~mask.bool(), -1e9)
+        a = torch.softmax(a, dim=-1).to(v.dtype)
+        return torch.matmul(a, v)
     biases = [tri_bias]
     if mask is not None:
         zero = torch.zeros((), dtype=tri_bias.dtype, device=q.device)
-        neg_val = -6e4 if tri_bias.dtype == torch.float16 else -1e9
-        neg_inf = torch.full((), neg_val, dtype=tri_bias.dtype, device=q.device)
+        neg_inf = torch.full((), -1e9, dtype=tri_bias.dtype, device=q.device)
         biases = [torch.where(mask, zero, neg_inf), tri_bias]
     return _attention(q * scale, k, v, biases)
 

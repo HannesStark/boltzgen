@@ -121,7 +121,6 @@ _CONFIG_BY_CC: Dict[Tuple[int, int], Dict[str, Dict[int, Dict[str, int]]]] = {
     },
 }
 
-_USE_SAFE_SETTINGS = False
 _SAFE_KEYS: set[tuple[int, str, int]] = set()
 _ONES: Dict[torch.device, torch.Tensor] = {}
 
@@ -820,7 +819,7 @@ def _pick_config(
 ) -> Dict[str, int]:
     dclass = "fp32" if dtype == torch.float32 else "16bit"
     dev_idx = device.index if device.index is not None else -1
-    if _USE_SAFE_SETTINGS or (dev_idx, dclass, D) in _SAFE_KEYS:
+    if (dev_idx, dclass, D) in _SAFE_KEYS:
         return dict(_SAFE_SINGLE_STAGE[dclass][D])
     profile = detect_gpu_profile(device)
     by_cc = _CONFIG_BY_CC.get(profile.cc, {}).get(dclass, {})
@@ -850,6 +849,62 @@ def _pick_config(
     return dict(_CONFIG_TABLE[D])
 
 
+def _validate_triattn_operands(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+) -> Optional[str]:
+    """Return an error message if operands violate Triton triangle-attention contracts."""
+    if not (q.is_cuda and k.is_cuda and v.is_cuda and bias.is_cuda):
+        return "all operands must be CUDA tensors"
+    if (
+        k.device != q.device
+        or v.device != q.device
+        or bias.device != q.device
+        or (mask is not None and mask.device != q.device)
+    ):
+        return "all operands must reside on the same CUDA device"
+    if q.dim() > 5 or k.dim() != q.dim() or v.dim() != q.dim():
+        return f"incompatible q/k/v ranks: {q.dim()}, {k.dim()}, {v.dim()}"
+    if bias.dim() > 5 or (mask is not None and mask.dim() > 5):
+        return "bias and mask must have rank <= 5"
+    q5, k5, v5, b5 = (
+        _ensure_dims(q, 5),
+        _ensure_dims(k, 5),
+        _ensure_dims(v, 5),
+        _ensure_dims(bias, 5),
+    )
+    B, N, H, SQ, D = map(int, q5.shape)
+    SK = int(k5.shape[3])
+    if SQ < 1 or SK < 1:
+        return f"empty sequence length SQ={SQ}, SK={SK}"
+    if tuple(k5.shape[:3]) != (B, N, H) or int(k5.shape[4]) != D:
+        return f"incompatible k shape {tuple(k5.shape)} for q {tuple(q5.shape)}"
+    if tuple(v5.shape) != (B, N, H, SK, D):
+        return f"incompatible v shape {tuple(v5.shape)} for q/k {(B, N, H, SK, D)}"
+    if (
+        b5.shape[0] not in (1, B)
+        or b5.shape[1] != 1
+        or b5.shape[2] not in (1, H)
+        or b5.shape[3] not in (1, SQ)
+        or b5.shape[4] not in (1, SK)
+    ):
+        return f"incompatible bias shape {tuple(b5.shape)} for {(B, 1, H, SQ, SK)}"
+    if mask is not None:
+        m5 = _ensure_dims(mask, 5)
+        if (
+            m5.shape[0] not in (1, B)
+            or m5.shape[1] not in (1, N)
+            or m5.shape[2] != 1
+            or m5.shape[3] != 1
+            or m5.shape[4] not in (1, SK)
+        ):
+            return f"incompatible mask shape {tuple(m5.shape)} for {(B, N, 1, 1, SK)}"
+    return None
+
+
 def flash_triattn_supported(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -859,7 +914,7 @@ def flash_triattn_supported(
 ) -> bool:
     if torch.is_grad_enabled():
         return False
-    if not (q.is_cuda and k.is_cuda and v.is_cuda and bias.is_cuda):
+    if _validate_triattn_operands(q, k, v, bias, mask) is not None:
         return False
     if not supports_triton_cuda(q.device, min_cc=8):
         return False
@@ -870,18 +925,12 @@ def flash_triattn_supported(
         return False
     if q.shape[-1] not in _SUPPORTED_D:
         return False
-    if q.dim() > 5 or k.dim() != q.dim() or v.dim() != q.dim():
-        return False
-    if q.shape[-2] < 1 or k.shape[-2] < 1:
-        return False
-    b5 = _ensure_dims(bias, 5)
-    if b5.shape[1] != 1:
-        return False
-    if mask is not None:
-        m5 = _ensure_dims(mask, 5)
-        if m5.shape[2] != 1 or m5.shape[3] != 1:
-            return False
-    q5, k5, v5 = _ensure_dims(q, 5), _ensure_dims(k, 5), _ensure_dims(v, 5)
+    q5, k5, v5, b5 = (
+        _ensure_dims(q, 5),
+        _ensure_dims(k, 5),
+        _ensure_dims(v, 5),
+        _ensure_dims(bias, 5),
+    )
     SQ, SK, D = int(q5.shape[3]), int(k5.shape[3]), int(q5.shape[4])
     SKp = -(-SK // 16) * 16
     if (
@@ -903,21 +952,16 @@ def flash_triangle_attention(
     scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Drop-in Triton flash triangle attention matching ``cuequivariance`` semantics."""
+    err = _validate_triattn_operands(q, k, v, bias, mask)
+    if err is not None:
+        raise ValueError(f"flash_triangle_attention: {err}")
     orig_ndim = q.dim()
     q = _ensure_dims(q, 5)
     k = _ensure_dims(k, 5)
     v = _ensure_dims(v, 5)
     bias = _ensure_dims(bias, 5)
-    if bias.shape[1] != 1:
-        raise ValueError(
-            f"flash_triangle_attention requires bias.shape[1] == 1, got {tuple(bias.shape)}"
-        )
     if mask is not None:
         mask = _ensure_dims(mask, 5)
-        if mask.shape[2] != 1 or mask.shape[3] != 1:
-            raise ValueError(
-                f"flash_triangle_attention requires mask.shape[2:4] == (1, 1), got {tuple(mask.shape)}"
-            )
         if mask.dtype != torch.bool:
             mask = mask.to(torch.bool)
 
@@ -1088,7 +1132,6 @@ def flash_triangle_attention(
             if (
                 isinstance(exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError))
                 or "out of memory" in str(exc).lower()
-                or _USE_SAFE_SETTINGS
                 or safe_key in _SAFE_KEYS
             ):
                 raise

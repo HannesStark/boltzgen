@@ -447,36 +447,47 @@ def gather_keys_torch(x: torch.Tensor, K: int) -> torch.Tensor:
     return out.view(B, K, 128, Dw).contiguous()
 
 
+_GATHER_KEYS_TRITON_DISABLED = False
+
+
+def _gather_keys_triton(x: torch.Tensor, K: int) -> torch.Tensor:
+    B, M, Dw = x.shape
+    with torch.cuda.device(x.device):
+        out = torch.empty((B, K, 128, Dw), dtype=x.dtype, device=x.device)
+        total = B * K * 128
+        BD = 128 if Dw >= 128 else max(16, triton.next_power_of_2(Dw))
+        BR = 32 if Dw >= 64 else 128
+        grid = (triton.cdiv(total, BR), triton.cdiv(Dw, BD))
+        _k_gather_keys[grid](x, out, M, K, Dw, total, BR=BR, BD=BD, num_warps=4)
+        return out
+
+
 def gather_keys(
     x: torch.Tensor, K: int, *, use_kernels: bool = True
 ) -> torch.Tensor:
     """Gather window keys ``[B, K*32, Dw] -> [B, K, 128, Dw]`` (W=32, H=128)."""
+    global _GATHER_KEYS_TRITON_DISABLED
     B, N, Dw = x.shape
     M = K * 32
     assert N == M, (N, K)
     x = x.contiguous()
     if (
         use_kernels
+        and not _GATHER_KEYS_TRITON_DISABLED
         and not torch.is_grad_enabled()
         and not x.requires_grad
         and supports_triton_cuda(x.device, min_cc=8)
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
         try:
-            with torch.cuda.device(x.device):
-                out = torch.empty((B, K, 128, Dw), dtype=x.dtype, device=x.device)
-                total = B * K * 128
-                BD = 128 if Dw >= 128 else max(16, triton.next_power_of_2(Dw))
-                BR = 32 if Dw >= 64 else 128
-                grid = (triton.cdiv(total, BR), triton.cdiv(Dw, BD))
-                _k_gather_keys[grid](x, out, M, K, Dw, total, BR=BR, BD=BD, num_warps=4)
-                return out
+            return _gather_keys_triton(x, K)
         except Exception as exc:  # noqa: BLE001
             if (
                 isinstance(exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError))
                 or "out of memory" in str(exc).lower()
             ):
                 raise
+            _GATHER_KEYS_TRITON_DISABLED = True
     return gather_keys_torch(x, K)
 
 
@@ -688,8 +699,8 @@ def prepare_atom_sample_pack(
         or dec_bias.dim() != 5
         or enc_bias.shape[:4] != (B, Kw, WQ, WK)
         or dec_bias.shape[:4] != (B, Kw, WQ, WK)
-        or enc_bias.shape[4] < 12
-        or dec_bias.shape[4] < 12
+        or enc_bias.shape[4] != 12
+        or dec_bias.shape[4] != 12
     ):
         return None
     dev = pad.device

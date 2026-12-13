@@ -521,18 +521,29 @@ def _mm(
         if out_dtype == torch.bfloat16:
             return torch.mm(x, w.w16.t())
         return torch.mm(x, w.w16.t(), out_dtype=torch.float32)
-    target = "high" if prec == "tf32" else "highest"
-    prev = torch.get_float32_matmul_precision()
-    changed = (target == "highest" and prev != "highest") or (
-        target == "high" and prev == "highest"
-    )
-    if changed:
-        torch.set_float32_matmul_precision(target)
-    try:
-        y = torch.mm(x if x.dtype == torch.float32 else x.float(), w.w32.t())
-    finally:
+    matmul_backend = torch.backends.cuda.matmul
+    if hasattr(matmul_backend, "fp32_precision"):
+        target_prec = "tf32" if prec == "tf32" else "ieee"
+        prev_prec = matmul_backend.fp32_precision
+        changed = prev_prec != target_prec
         if changed:
-            torch.set_float32_matmul_precision(prev)
+            matmul_backend.fp32_precision = target_prec
+        try:
+            y = torch.mm(x if x.dtype == torch.float32 else x.float(), w.w32.t())
+        finally:
+            if changed:
+                matmul_backend.fp32_precision = prev_prec
+    else:
+        want_tf32 = prec == "tf32"
+        prev_tf32 = matmul_backend.allow_tf32
+        changed = prev_tf32 != want_tf32
+        if changed:
+            matmul_backend.allow_tf32 = want_tf32
+        try:
+            y = torch.mm(x if x.dtype == torch.float32 else x.float(), w.w32.t())
+        finally:
+            if changed:
+                matmul_backend.allow_tf32 = prev_tf32
     return y if out_dtype == torch.float32 else y.to(out_dtype)
 
 

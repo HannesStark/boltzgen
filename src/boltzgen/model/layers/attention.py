@@ -3,6 +3,8 @@ from einops.layers.torch import Rearrange
 from torch import Tensor, nn
 import boltzgen.model.layers.initialize as init
 
+_FUSED_PROJ_Z_DISABLED = False
+
 
 class AttentionPairBias(nn.Module):
     """Attention pair bias layer."""
@@ -123,8 +125,11 @@ class AttentionPairBias(nn.Module):
                     z_in = z_in.to(w_dtype)
             return self.proj_z(z_in)
 
+        global _FUSED_PROJ_Z_DISABLED
+        bias = None
         if (
             use_kernels
+            and not _FUSED_PROJ_Z_DISABLED
             and self.compute_pair_bias
             and not self.training
             and not torch.is_grad_enabled()
@@ -147,10 +152,8 @@ class AttentionPairBias(nn.Module):
                         or "out of memory" in str(exc).lower()
                     ):
                         raise
-                    bias = _fallback_proj_z(z)
-            else:
-                bias = _fallback_proj_z(z)
-        else:
+                    _FUSED_PROJ_Z_DISABLED = True
+        if bias is None:
             bias = _fallback_proj_z(z)
         if multiplicity > 1:
             bias = bias.repeat_interleave(multiplicity, 0)

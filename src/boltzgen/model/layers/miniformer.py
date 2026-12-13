@@ -121,7 +121,12 @@ class MiniformerLayer(nn.Module):
             dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
             z = z + dropout * self.triangular(z, mask=pair_mask)
         else:
-            z = z + self.triangular(z, mask=pair_mask).float()
+            tri_out = self.triangular(z, mask=pair_mask)
+            z = z + (
+                tri_out.float()
+                if tri_out.dtype in (torch.float16, torch.bfloat16)
+                else tri_out
+            )
         z = z + self.transition_z(z)
 
         # Compute sequence stack
@@ -216,7 +221,12 @@ class MiniformerNoSeqLayer(nn.Module):
             dropout = get_dropout_mask_rowise(self.dropout, z, self.training)
             z = z + dropout * self.triangular(z, mask=pair_mask)
         else:
-            z = z + self.triangular(z, mask=pair_mask).float()
+            tri_out = self.triangular(z, mask=pair_mask)
+            z = z + (
+                tri_out.float()
+                if tri_out.dtype in (torch.float16, torch.bfloat16)
+                else tri_out
+            )
         z = z + self.transition_z(z)
 
         # Post-LN

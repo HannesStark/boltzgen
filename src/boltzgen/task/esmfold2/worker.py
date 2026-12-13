@@ -396,6 +396,8 @@ def run_request(
     # Move only the 5 token tensors needed by ESMC instead of the entire
     # uncropped feature dict (avoids copying O(L_full^2) and full-atom tensors).
     transfer_oom = False
+    full_lm_inputs = None
+    cropped = None
     try:
         full_lm_inputs = {
             k: full[k].to(device, non_blocking=True) for k in _LM_FEATURE_KEYS
@@ -406,6 +408,8 @@ def run_request(
             raise
         transfer_oom = True
     if transfer_oom:
+        full_lm_inputs = None
+        cropped = None
         controller.graphs.clear()
         controller.masks.clear()
         gc.collect()

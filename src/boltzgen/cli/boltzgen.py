@@ -900,18 +900,23 @@ def _predict_step_cache_key(config: omegaconf.DictConfig):
     )
 
 
-def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
-    """Return True when nvidia-smi reports a visible GPU under ``threshold_gib`` VRAM.
+def _query_nvidia_gpus() -> List[Tuple[str, str, Tuple[int, int], float]]:
+    """Query visible NVIDIA GPUs via nvidia-smi without initializing a CUDA context.
 
-    Uses ``nvidia-smi`` instead of ``torch.cuda`` so the parent CLI process does
-    not initialize a CUDA primary context before spawning an isolated GPU worker
-    such as ``esmfold2_scoring``.
+    Returns a list of ``(uuid, name, (cc_major, cc_minor), memory_mib)`` entries
+    filtered by ``CUDA_VISIBLE_DEVICES`` when set.
     """
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        visible_raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
+        if not visible_raw or visible_raw in ("-1", "NoDevFiles", "none"):
+            return []
+    else:
+        visible_raw = None
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=memory.total",
+                "--query-gpu=uuid,name,compute_cap,memory.total",
                 "--format=csv,noheader,nounits",
             ],
             stderr=subprocess.DEVNULL,
@@ -919,30 +924,53 @@ def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
             timeout=5,
         )
     except Exception:  # noqa: BLE001
-        return False
-    mibs: List[float] = []
+        return []
+    gpus: List[Tuple[str, str, Tuple[int, int], float]] = []
     for line in out.splitlines():
-        token = line.strip()
-        if not token:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
             continue
+        uuid = parts[0]
+        mem_str = parts[-1]
+        cc_str = parts[-2]
+        name = ", ".join(parts[1:-2])
         try:
-            mibs.append(float(token))
+            mem_mib = float(mem_str)
+            cc_parts = cc_str.split(".")
+            cc = (int(cc_parts[0]), int(cc_parts[1]) if len(cc_parts) > 1 else 0)
         except ValueError:
             continue
-    if not mibs:
-        return False
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if visible:
-        selected = []
-        for part in visible.split(","):
-            part = part.strip()
-            if part.isdigit():
-                idx = int(part)
-                if 0 <= idx < len(mibs):
-                    selected.append(mibs[idx])
-        if selected:
-            mibs = selected
-    return min(mibs) < threshold_gib * 1024.0
+        gpus.append((uuid, name, cc, mem_mib))
+    if not gpus or visible_raw is None:
+        return gpus
+    selected: List[Tuple[str, str, Tuple[int, int], float]] = []
+    for part in visible_raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token.startswith("-"):
+            break
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < len(gpus):
+                selected.append(gpus[idx])
+        else:
+            for gpu in gpus:
+                if gpu[0] == token or gpu[0].startswith(token):
+                    selected.append(gpu)
+                    break
+    return selected
+
+
+def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
+    """Return True when nvidia-smi reports a visible GPU under ``threshold_gib`` VRAM.
+
+    Uses ``nvidia-smi`` instead of ``torch.cuda`` so the parent CLI process does
+    not initialize a CUDA primary context before spawning an isolated GPU worker
+    such as ``esmfold2_scoring``.
+    """
+    gpus = _query_nvidia_gpus()
+    return bool(gpus) and min(g[3] for g in gpus) < threshold_gib * 1024.0
 
 
 def execute_command(args: argparse.Namespace) -> None:
@@ -1217,11 +1245,23 @@ class BinderDesignPipeline:
         protocol = args.protocol
         use_solublempnn = _resolve_inverse_fold_model(args) == "solublempnn"
 
-        # Handle use_kernels argument
-        device_capability = (
-            torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
-        )
+        # Handle use_kernels argument without initializing a parent CUDA primary
+        # context during configuration (so low-VRAM subprocess workers like
+        # esmfold2_scoring get 100% of GPU VRAM).
         is_rocm = getattr(torch.version, "hip", None) is not None
+        nv_gpus = (
+            _query_nvidia_gpus()
+            if (not is_rocm and not torch.cuda.is_initialized())
+            else []
+        )
+        if nv_gpus:
+            device_capability = nv_gpus[0][2]
+        else:
+            device_capability = (
+                torch.cuda.get_device_capability()
+                if torch.cuda.is_available()
+                else (0, 0)
+            )
         use_kernels = None
         if args.use_kernels == "auto":
             use_kernels = (not is_rocm) and device_capability[0] >= 8
@@ -1233,9 +1273,25 @@ class BinderDesignPipeline:
             raise ValueError(f"Invalid use_kernels value: {args.use_kernels}")
         print(f"Using kernels: {use_kernels} [device capability: {device_capability}]")
         try:
-            from boltzgen.model.kernels import detect_gpu_profile, format_gpu_profile
+            from boltzgen.model.kernels import (
+                detect_gpu_profile,
+                format_gpu_profile,
+                gpu_profile_from_specs,
+                triton_available,
+            )
 
-            print(format_gpu_profile(detect_gpu_profile()))
+            if nv_gpus:
+                _, gpu_name, gpu_cc, gpu_mib = nv_gpus[0]
+                profile = gpu_profile_from_specs(
+                    gpu_name,
+                    gpu_cc,
+                    int(gpu_mib * 1024 * 1024),
+                    0,
+                    triton_ok=triton_available(),
+                )
+            else:
+                profile = detect_gpu_profile()
+            print(format_gpu_profile(profile))
         except Exception:  # noqa: BLE001
             pass
 

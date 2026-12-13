@@ -793,9 +793,14 @@ class MSALayer(nn.Module):
                 m, z, token_mask, chunk_heads_pwa
             )
         else:
-            m = m + self.pair_weighted_averaging(
+            pwa_out = self.pair_weighted_averaging(
                 m, z, token_mask, chunk_heads_pwa
-            ).float()
+            )
+            m = m + (
+                pwa_out.float()
+                if pwa_out.dtype in (torch.float16, torch.bfloat16)
+                else pwa_out
+            )
         m = m + self.msa_transition(m, chunk_size_transition_msa)
 
         z = z + self.outer_product_mean(m, msa_mask, chunk_size_outer_product)

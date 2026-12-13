@@ -1403,7 +1403,7 @@ def test_smem_adaptive_kernel_configs(monkeypatch: pytest.MonkeyPatch) -> None:
     rtx6000 = gpu_profile_from_specs("RTX PRO 6000", (12, 0), 96 * GiB, 99 * KiB)
     dummy_dev = torch.device("cpu")
 
-    monkeypatch.setattr(tri_mod, "_USE_SAFE_SETTINGS", False)
+    monkeypatch.setattr(tri_mod, "_SAFE_KEYS", set())
 
     monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: h200)
     assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev)["num_stages"] == 3
@@ -1977,7 +1977,30 @@ def test_pr308_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert out16.shape == q16.shape
     assert torch.isfinite(out16).all()
 
-    # 2. Eval PairformerLayer preserves FP32 residual promotion on BF16 z.
+    # 1b. FP16 q with FP32 tri_bias + large bias on fully masked row stays finite and masked.
+    b32_large = torch.zeros(1, 1, 2, 4, 4, dtype=torch.float32)
+    b32_large[..., 1] = 64.0
+    v16_ref = torch.zeros(1, 2, 2, 4, 8, dtype=torch.float16)
+    v16_ref[..., 1, :] = 1.0
+    q16_z = torch.zeros(1, 2, 2, 4, 8, dtype=torch.float16)
+    out16_mix = prim._fallback_pytorch_triattn(q16_z, q16_z, v16_ref, b32_large, m16, 8**-0.5)
+    assert torch.isfinite(out16_mix).all()
+    # Row 1 is fully masked, so uniform softmax over 4 keys -> mean of [0, 1, 0, 0] = 0.25.
+    assert torch.allclose(out16_mix[0, 1], torch.full_like(out16_mix[0, 1], 0.25), atol=1e-2)
+
+    # 1c. _cueq_has_sm120f_support resolves the submodule flag even when package exports a function.
+    fake_ops_mod = types.ModuleType("cuequivariance_ops_torch.triangle_attention")
+    fake_ops_mod._HAS_SM120F_SUPPORT = True
+    fake_ops_pkg = types.ModuleType("cuequivariance_ops_torch")
+    fake_ops_pkg.triangle_attention = lambda *a, **kw: None  # function shadowing submodule
+    monkeypatch.setitem(sys.modules, "cuequivariance_ops_torch", fake_ops_pkg)
+    monkeypatch.setitem(
+        sys.modules, "cuequivariance_ops_torch.triangle_attention", fake_ops_mod
+    )
+    monkeypatch.setattr(prim, "_CUEQ_SM120F_SUPPORT", None)
+    assert prim._cueq_has_sm120f_support() is True
+
+    # 2. Eval PairformerLayer preserves FP32 residual promotion on BF16 z and keeps FP64 exact.
     pf = PairformerLayer(token_s=16, token_z=16, num_heads=2, pairwise_head_width=8, pairwise_num_heads=2).eval()
     s_in = torch.randn(1, 4, 16)
     z_bf16 = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
@@ -1986,6 +2009,13 @@ def test_pr308_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
         _, z_out = pf(s_in, z_bf16, mask, pair_mask, use_kernels=False)
     assert z_out.dtype == torch.float32
+    from boltzgen.model.layers.miniformer import MiniformerNoSeqLayer
+
+    mf64 = MiniformerNoSeqLayer(token_z=8).double().eval()
+    z64 = torch.randn(1, 3, 3, 8, dtype=torch.float64)
+    with torch.no_grad():
+        z64_out = mf64(z64, torch.ones(1, 3, 3, dtype=torch.float64))
+    assert z64_out.dtype == torch.float64
 
     # 3. TemplateModule empty shortcut preserves autograd when grad is enabled.
     tm = TemplateModule(token_z=8, template_dim=8, template_blocks=1, miniformer_blocks=True).eval()
@@ -2017,16 +2047,28 @@ def test_pr308_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         ).eval()
         assert dc_inf._get_folded_proj("token_trans_proj_z") is None
 
-    # 5. dit._mm preserves "medium" matmul precision without mixed-API error.
-    prev_prec = torch.get_float32_matmul_precision()
-    try:
-        torch.set_float32_matmul_precision("medium")
-        w_packed = dit_mod._PackedWeight(torch.eye(4), use_bf16=False)
-        y = dit_mod._mm(torch.ones(2, 4), w_packed, "ieee")
-        assert torch.allclose(y, torch.ones(2, 4))
-        assert torch.get_float32_matmul_precision() == "medium"
-    finally:
-        torch.set_float32_matmul_precision(prev_prec)
+    # 5. dit._mm preserves new-API fp32_precision without mixed-API error.
+    mb = torch.backends.cuda.matmul
+    if hasattr(mb, "fp32_precision"):
+        prev_prec = mb.fp32_precision
+        try:
+            mb.fp32_precision = "ieee"
+            w_packed = dit_mod._PackedWeight(torch.eye(4), use_bf16=False)
+            y = dit_mod._mm(torch.ones(2, 4), w_packed, "tf32")
+            assert torch.allclose(y, torch.ones(2, 4))
+            assert mb.fp32_precision == "ieee"
+        finally:
+            mb.fp32_precision = prev_prec
+    else:
+        prev_tf32 = mb.allow_tf32
+        try:
+            mb.allow_tf32 = False
+            w_packed = dit_mod._PackedWeight(torch.eye(4), use_bf16=False)
+            y = dit_mod._mm(torch.ones(2, 4), w_packed, "tf32")
+            assert torch.allclose(y, torch.ones(2, 4))
+            assert mb.allow_tf32 is False
+        finally:
+            mb.allow_tf32 = prev_tf32
 
     # 6. predict_model_cache_key distinguishes trainer precision.
     ckpt_dummy = tmp_path / "dummy.ckpt"
@@ -2084,15 +2126,28 @@ def test_pr308_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert got[50:75] == [1.8] * 25
     assert got[75:100] == [2.0] * 25
 
-    # 9. _low_vram_gpu_detected parses nvidia-smi output and respects CUDA_VISIBLE_DEVICES.
+    # 9. _low_vram_gpu_detected parses nvidia-smi output and respects CUDA_VISIBLE_DEVICES (indices, UUIDs, empty/-1).
     from boltzgen.cli import boltzgen as cli_mod
 
     monkeypatch.setattr(
         cli_mod.subprocess,
         "check_output",
-        lambda *a, **kw: "24576\n81920\n",
+        lambda *a, **kw: "GPU-aaaa-1111, NVIDIA L4, 8.9, 24576\nGPU-bbbb-2222, NVIDIA H100, 9.0, 81920\n",
     )
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     assert cli_mod._low_vram_gpu_detected(36.0) is True
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     assert cli_mod._low_vram_gpu_detected(36.0) is False
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-bbbb-2222")
+    assert cli_mod._low_vram_gpu_detected(36.0) is False
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert cli_mod._low_vram_gpu_detected(36.0) is False
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert cli_mod._low_vram_gpu_detected(36.0) is False
+
+    # 10. triattn operand validation rejects shape mismatches and cross-device inputs.
+    from boltzgen.model.kernels import triattn as tri_mod
+
+    q_ok = torch.zeros(1, 2, 2, 4, 32)
+    b_bad = torch.zeros(1, 1, 2, 4, 2)
+    assert tri_mod._validate_triattn_operands(q_ok, q_ok, q_ok, b_bad) is not None

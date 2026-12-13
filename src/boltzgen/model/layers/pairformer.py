@@ -232,7 +232,9 @@ class PairformerModule(nn.Module):
                         s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
                     )
                 if capture_failed:
+                    self.invalidate_graph_cache()
                     self._graph_disabled = True
+                    torch.cuda.empty_cache()
                     return self._run_layers(
                         s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
                     )
@@ -265,7 +267,12 @@ class PairformerModule(nn.Module):
             return self._run_layers(
                 s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
             )
-        except torch.cuda.OutOfMemoryError:
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if (
+                not isinstance(exc, torch.cuda.OutOfMemoryError)
+                and "out of memory" not in str(exc).lower()
+            ):
+                raise
             if not self._graph_cache:
                 raise
             self.invalidate_graph_cache()
@@ -354,10 +361,16 @@ class PairformerLayer(nn.Module):
                 use_kernels=use_cuequiv_attn or use_kernels,
             )
         else:
-            # Preserve FP32 residual accumulation matching baseline's eval dropout mask promotion.
-            z = z + self.tri_mul_out(
+            # Preserve FP32 residual promotion for 16-bit updates (matching baseline eval dropout)
+            # without downgrading FP64 updates.
+            tri_out = self.tri_mul_out(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-            ).float()
+            )
+            z = z + (
+                tri_out.float()
+                if tri_out.dtype in (torch.float16, torch.bfloat16)
+                else tri_out
+            )
             z = z + self.tri_mul_in(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
             )
@@ -524,10 +537,16 @@ class PairformerNoSeqLayer(nn.Module):
                 use_kernels=use_cuequiv_attn or use_kernels,
             )
         else:
-            # Preserve FP32 residual accumulation matching baseline's eval dropout mask promotion.
-            z = z + self.tri_mul_out(
+            # Preserve FP32 residual promotion for 16-bit updates (matching baseline eval dropout)
+            # without downgrading FP64 updates.
+            tri_out = self.tri_mul_out(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-            ).float()
+            )
+            z = z + (
+                tri_out.float()
+                if tri_out.dtype in (torch.float16, torch.bfloat16)
+                else tri_out
+            )
             z = z + self.tri_mul_in(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
             )

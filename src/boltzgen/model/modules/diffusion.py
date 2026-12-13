@@ -716,6 +716,7 @@ class AtomDiffusion(Module):
             if not bool((mask_sum > 0).all().item()) or not bool(
                 (align_w_sum > 0).all().item()
             ):
+                self._last_sample_fallback_reason = "empty atom mask"
                 return None
             inv_mask_sum = (1.0 / mask_sum).contiguous()
             inv_align_w_sum = (1.0 / align_w_sum).contiguous()
