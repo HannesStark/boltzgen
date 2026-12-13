@@ -368,6 +368,8 @@ class Predict(Task):
                     and not getattr(self.model_module, "checkpoints", None)
                 ):
                     self.model_module._trainer = None
+                    if hasattr(self.model_module, "_invalidate_inference_caches"):
+                        self.model_module._invalidate_inference_caches()
                     _ACTIVE_MODEL_CACHE["models"][cache_key] = self.model_module
                 del self.model_module
         finally:

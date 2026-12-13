@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
@@ -26,10 +25,6 @@ from boltzgen.model.modules.trunk import (
     MSAModule,
     TemplateModule,
     TokenDistanceModule,
-)
-from boltzgen.task.analyze.analyze_utils import (
-    compute_sasa,
-    structure_to_biotite_atoms,
 )
 from boltzgen.task.esmfold2.runtime import resolve_python, resolved_python_cache
 from boltzgen.task.predict.predict import (
@@ -1252,7 +1247,12 @@ def test_cuda_triton_kernels_parity_and_invalidation() -> None:
             save_traj=False,
         )["sample_atom_coords"]
         assert diff_mod._last_sample_fast_path_used
-        assert diff_mod._last_sample_used_cuda_graph
+        from boltzgen.model.kernels import detect_gpu_profile
+
+        assert (
+            diff_mod._last_sample_used_cuda_graph
+            == detect_gpu_profile(device).diffusion_use_cuda_graph
+        )
         assert torch.isfinite(g0).all()
         torch.manual_seed(42)
         torch.cuda.manual_seed_all(42)
@@ -1268,3 +1268,517 @@ def test_cuda_triton_kernels_parity_and_invalidation() -> None:
             save_traj=False,
         )["sample_atom_coords"]
         assert torch.equal(g0, g1)
+
+
+def test_gpu_profile_from_specs_all_architectures() -> None:
+    """Automatic GPU profiling must derive safe, tuned setups from hardware specs."""
+    from boltzgen.model.kernels import format_gpu_profile, gpu_profile_from_specs
+
+    GiB = 1024**3
+    KiB = 1024
+
+    h200 = gpu_profile_from_specs("NVIDIA H200", (9, 0), 141 * GiB, 228 * KiB)
+    assert h200.triton_supported is True
+    assert h200.low_smem is False
+    assert h200.diffusion_prec == "bf16"
+    assert h200.diffusion_use_cuda_graph is True
+    assert h200.pairformer_max_graphs == 2
+    assert h200.esmfold2_diffusion_max_tokens == 1024
+    assert h200.esmfold2_persist_trunk is True
+    assert h200.tier == "hopper-high-vram"
+    assert "sm_90" in format_gpu_profile(h200)
+
+    a100_80 = gpu_profile_from_specs("NVIDIA A100-SXM4-80GB", (8, 0), 80 * GiB, 164 * KiB)
+    assert a100_80.triton_supported is True
+    assert a100_80.low_smem is False
+    assert a100_80.pairformer_max_graphs == 2
+    assert a100_80.esmfold2_diffusion_max_tokens == 1024
+    assert a100_80.tier == "ampere-high-vram"
+
+    a100_40 = gpu_profile_from_specs("NVIDIA A100-PCIE-40GB", (8, 0), 40 * GiB, 164 * KiB)
+    assert a100_40.low_smem is False
+    assert a100_40.pairformer_max_graphs == 1
+    assert a100_40.esmfold2_diffusion_max_tokens == 512
+    assert a100_40.esmfold2_persist_trunk is True
+    assert a100_40.tier == "ampere-mid-vram"
+
+    # AWS L4 reports 22888 MiB (~22.35 GiB) and 99 KiB opt-in SMEM.
+    l4 = gpu_profile_from_specs("NVIDIA L4", (8, 9), 22888 * 1024**2, 99 * KiB)
+    assert l4.triton_supported is True
+    assert l4.low_smem is True
+    assert l4.diffusion_use_cuda_graph is True
+    assert l4.pairformer_max_graphs == 0
+    assert l4.esmfold2_trunk_max_tokens == 256
+    assert l4.esmfold2_diffusion_max_tokens == 256
+    assert l4.esmfold2_persist_trunk is False
+    assert l4.tier == "ada-std-vram"
+
+    rtx6000 = gpu_profile_from_specs(
+        "NVIDIA RTX PRO 6000 Blackwell", (12, 0), 96 * GiB, 99 * KiB
+    )
+    assert rtx6000.triton_supported is True
+    assert rtx6000.low_smem is True
+    assert rtx6000.pairformer_max_graphs == 2
+    assert rtx6000.esmfold2_diffusion_max_tokens == 1024
+    assert rtx6000.tier == "blackwell-ws-high-vram"
+
+    rtx4080 = gpu_profile_from_specs("NVIDIA GeForce RTX 4080", (8, 9), 16 * GiB, 99 * KiB)
+    assert rtx4080.triton_supported is True
+    assert rtx4080.low_smem is True
+    assert rtx4080.diffusion_use_cuda_graph is False
+    assert rtx4080.pairformer_max_graphs == 0
+    assert rtx4080.esmfold2_diffusion_max_tokens == 0
+
+    t4 = gpu_profile_from_specs("Tesla T4", (7, 5), 16 * GiB, 64 * KiB)
+    assert t4.triton_supported is False
+    assert t4.diffusion_use_cuda_graph is False
+    assert t4.pairformer_max_graphs == 0
+    assert t4.tier == "turing-low-vram"
+
+    rocm = gpu_profile_from_specs(
+        "AMD Instinct MI300X", (9, 4), 192 * GiB, 64 * KiB, is_rocm=True
+    )
+    assert rocm.triton_supported is False
+    assert rocm.diffusion_use_cuda_graph is False
+    assert rocm.pairformer_max_graphs == 0
+    assert rocm.esmfold2_diffusion_max_tokens == 0
+    assert rocm.tier == "rocm-high-vram"
+
+    cpu = gpu_profile_from_specs("cpu", (0, 0), 0, 0, device_type="cpu")
+    assert cpu.triton_supported is False
+    assert cpu.tier == "cpu"
+    assert "CPU mode" in format_gpu_profile(cpu)
+
+    # Older PyTorch without bf16->fp32 torch.mm falls back to tf32.
+    old_pt = gpu_profile_from_specs(
+        "NVIDIA L4", (8, 9), 24 * GiB, 99 * KiB, bf16_mm_fp32=False
+    )
+    assert old_pt.diffusion_prec == "tf32"
+
+    # Explicit env overrides.
+    no_graphs = gpu_profile_from_specs(
+        "NVIDIA H200", (9, 0), 141 * GiB, 228 * KiB, cuda_graphs_off=True
+    )
+    assert no_graphs.diffusion_use_cuda_graph is False
+    assert no_graphs.pairformer_max_graphs == 0
+    assert no_graphs.esmfold2_diffusion_max_tokens == 0
+
+    pf_override = gpu_profile_from_specs(
+        "NVIDIA L4",
+        (8, 9),
+        24 * GiB,
+        99 * KiB,
+        pairformer_max_graphs_env="1",
+        diffusion_prec_env="tf32",
+    )
+    assert pf_override.pairformer_max_graphs == 1
+    assert pf_override.diffusion_prec == "tf32"
+
+
+def test_smem_adaptive_kernel_configs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Triattn, DiT, and Atom kernel tiles must adapt to high- vs low-SMEM GPUs."""
+    from boltzgen.model.kernels import gpu_profile_from_specs
+    from boltzgen.model.kernels import atom as atom_mod
+    from boltzgen.model.kernels import dit as dit_mod
+    from boltzgen.model.kernels import triattn as tri_mod
+
+    GiB, KiB = 1024**3, 1024
+    h200 = gpu_profile_from_specs("H200", (9, 0), 141 * GiB, 228 * KiB)
+    a100 = gpu_profile_from_specs("A100", (8, 0), 80 * GiB, 164 * KiB)
+    l4 = gpu_profile_from_specs("L4", (8, 9), 24 * GiB, 99 * KiB)
+    rtx6000 = gpu_profile_from_specs("RTX PRO 6000", (12, 0), 96 * GiB, 99 * KiB)
+    dummy_dev = torch.device("cpu")
+
+    monkeypatch.setattr(tri_mod, "_USE_SAFE_SETTINGS", False)
+
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: h200)
+    assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev)["num_stages"] == 3
+    assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["BLOCK_N"] == 64
+
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev: a100)
+    cfg_a100 = tri_mod._pick_config(32, torch.bfloat16, dummy_dev)
+    assert cfg_a100["BLOCK_N"] == 64 and cfg_a100["ROWS"] == 1
+
+    for low_prof in (l4, rtx6000):
+        monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev, p=low_prof: p)
+        assert tri_mod._pick_config(32, torch.bfloat16, dummy_dev)["num_stages"] == 2
+        assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["num_stages"] == 1
+        assert tri_mod._pick_config(64, torch.bfloat16, dummy_dev)["BLOCK_N"] == 32
+        assert tri_mod._pick_config(32, torch.float32, dummy_dev)["num_stages"] == 1
+
+    # DiT flash attention tiles
+    assert dit_mod._flash_cfg(1024, "tf32", low_smem=False) == (64, 128, 4, 1)
+    assert dit_mod._flash_cfg(1024, "tf32", low_smem=True) == (64, 64, 4, 1)
+    assert dit_mod._flash_cfg(256, "ieee", low_smem=True) == (64, 32, 4, 1)
+    assert dit_mod._flash_cfg(1024, "bf16", low_smem=True) == (64, 128, 4, 1)
+
+    # Atom tiles
+    monkeypatch.setattr(atom_mod, "detect_gpu_profile", lambda dev: h200)
+    assert atom_mod._atom_cfg(dummy_dev)["BM_A"] == 64
+    assert atom_mod._atom_cfg(dummy_dev)["STAGES"] is None
+    monkeypatch.setattr(atom_mod, "detect_gpu_profile", lambda dev: l4)
+    assert atom_mod._atom_cfg(dummy_dev)["BM_A"] == 32
+    assert atom_mod._atom_cfg(dummy_dev)["BM_C"] == 32
+    assert atom_mod._atom_cfg(dummy_dev)["BC"] == 32
+    assert atom_mod._atom_cfg(dummy_dev)["STAGES"] == 1
+
+
+def test_kernel_triangular_attn_triton_error_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-OOM Triton errors in flash_triangle_attention must fall back cleanly."""
+    from boltzgen.model.kernels import triattn as tri_mod
+    from boltzgen.model.layers.triangular_attention import primitives as prim
+
+    monkeypatch.setattr(prim, "_FLASH_TRIATTN_DISABLED", False)
+    monkeypatch.setattr(tri_mod, "flash_triattn_supported", lambda *a, **kw: True)
+
+    calls = {"tri": 0}
+
+    def boom_resource(*args, **kwargs):
+        calls["tri"] += 1
+        raise RuntimeError("out of resource: shared memory")
+
+    monkeypatch.setattr(tri_mod, "flash_triangle_attention", boom_resource)
+
+    # Force ImportError on cuequivariance so the pure PyTorch fallback is also exercised.
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_cueq(name, *args, **kwargs):
+        if name.startswith("cuequivariance"):
+            raise ImportError("no cueq in test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cueq)
+
+    torch.manual_seed(0)
+    B, N, H, SQ, SK, D = 1, 3, 2, 4, 4, 16
+    q = torch.randn(B, N, H, SQ, D)
+    k = torch.randn(B, N, H, SK, D)
+    v = torch.randn(B, N, H, SK, D)
+    tri_bias = torch.randn(B, 1, H, SQ, SK)
+    mask = torch.ones(B, N, 1, 1, SK, dtype=torch.bool)
+    mask[..., -1] = False
+    scale = D**-0.5
+
+    out = prim.kernel_triangular_attn(q, k, v, tri_bias, mask, scale)
+    mask_bias = torch.where(mask, torch.zeros(()), torch.full((), -1e9))
+    expected = prim._attention(q * scale, k, v, [mask_bias, tri_bias])
+    torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
+    assert prim._FLASH_TRIATTN_DISABLED is True
+    assert calls["tri"] == 1
+
+    # Subsequent calls skip the broken Triton kernel directly.
+    out2 = prim.kernel_triangular_attn(q, k, v, tri_bias, mask, scale)
+    torch.testing.assert_close(out2, expected, atol=1e-6, rtol=1e-6)
+    assert calls["tri"] == 1
+
+    # OutOfMemoryError must NOT be swallowed as a Triton failure.
+    monkeypatch.setattr(prim, "_FLASH_TRIATTN_DISABLED", False)
+
+    def boom_oom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("simulated OOM")
+
+    monkeypatch.setattr(tri_mod, "flash_triangle_attention", boom_oom)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        prim.kernel_triangular_attn(q, k, v, tri_bias, mask, scale)
+    assert prim._FLASH_TRIATTN_DISABLED is False
+
+
+def test_esmfold2_gpu_limits_and_oom_graph_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ESMFold2 must scale graph limits by VRAM and catch OutOfMemoryError in _run."""
+    from types import SimpleNamespace
+
+    from boltzgen.task.esmfold2 import acceleration as accel_mod
+
+    GiB = 1024**3
+
+    class _DummyCudaModel:
+        def parameters(self):
+            yield SimpleNamespace(device=torch.device("cuda", 0))
+
+    monkeypatch.delenv("BOLTZGEN_DISABLE_CUDA_GRAPHS", raising=False)
+    monkeypatch.delenv("BOLTZGEN_CUDA_GRAPHS", raising=False)
+    monkeypatch.setattr(accel_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(accel_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(accel_mod.torch.version, "hip", None, raising=False)
+
+    def _with_vram(gib: float):
+        monkeypatch.setattr(
+            accel_mod.torch.cuda,
+            "get_device_properties",
+            lambda idx: SimpleNamespace(total_memory=int(gib * GiB)),
+        )
+
+    _with_vram(141.0)
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "auto", requested_persist=True
+    ) == (256, 1024, True)
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "fused", requested_persist=True
+    ) == (512, 1024, True)
+
+    _with_vram(40.0)
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "auto", requested_persist=True
+    ) == (256, 512, True)
+
+    _with_vram(22.35)  # L4 24 GB
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "fused", requested_persist=True
+    ) == (256, 256, False)
+
+    _with_vram(16.0)
+    assert accel_mod._esmfold2_gpu_limits(
+        _DummyCudaModel(), "auto", requested_persist=True
+    ) == (0, 0, False)
+
+    # _run must catch torch.cuda.OutOfMemoryError, clear graphs/masks, and run eager.
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+
+    ctrl = accel_mod.AcceleratedInference(
+        torch.nn.Module(), graphs=True, max_tokens=512, diffusion_max_tokens=1024
+    )
+    ctrl.graphs["other"] = object()
+    ctrl.masks.entries["k"] = "v"
+    empty_calls = {"n": 0}
+    monkeypatch.setattr(accel_mod.torch.cuda, "Stream", lambda device=None: SimpleNamespace(device=device))
+    monkeypatch.setattr(
+        accel_mod.torch.cuda,
+        "empty_cache",
+        lambda: empty_calls.__setitem__("n", empty_calls["n"] + 1),
+    )
+
+    def oom_graph(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("simulated graph capture OOM")
+
+    monkeypatch.setattr(accel_mod, "_Graph", oom_graph)
+
+    with torch.no_grad():
+        result = ctrl._run(
+            "diffusion",
+            lambda **kw: "eager-ok",
+            {"x_noisy": _FakeCudaTensor(), "t_hat": 1.0},
+            ("x_noisy", "t_hat"),
+            128,
+        )
+    assert result == "eager-ok"
+    assert "diffusion" in ctrl.disabled
+    assert ctrl.stats["diffusion_fallbacks"] == 1
+    assert ctrl.graphs == {}
+    assert ctrl.masks.entries == {}
+    assert empty_calls["n"] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_fast_diffusion_triton_error_fallback_restores_rng(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Triton compile/resource failure in _sample_fast_graph must fall back with exact RNG."""
+    from boltzgen.model.kernels import dit as dit_mod
+    from boltzgen.model.kernels import supports_triton_cuda
+    from boltzgen.model.kernels.atom import gather_keys
+    from boltzgen.model.modules.diffusion import AtomDiffusion
+
+    device = torch.device("cuda")
+    if not supports_triton_cuda(device, min_cc=8):
+        pytest.skip("Ampere+ CUDA with Triton required")
+
+    torch.manual_seed(11)
+    B, NT, M, mult = 1, 8, 32, 2
+    diff_mod = AtomDiffusion(
+        score_model_args=dict(
+            token_s=384,
+            atom_s=128,
+            atoms_per_window_queries=32,
+            atoms_per_window_keys=128,
+            sigma_data=16.0,
+            dim_fourier=256,
+            atom_encoder_depth=3,
+            atom_encoder_heads=4,
+            token_transformer_depth=2,
+            token_transformer_heads=16,
+            atom_decoder_depth=3,
+            atom_decoder_heads=4,
+            conditioning_transition_layers=1,
+        ),
+        num_sampling_steps=3,
+        step_scale=1.0,
+        noise_scale=1.0,
+        coordinate_augmentation_inference=True,
+        alignment_reverse_diff=True,
+    ).to(device).eval().requires_grad_(False)
+    with torch.no_grad():
+        for param in diff_mod.parameters():
+            param.normal_(0.0, 0.03)
+
+    a2t = torch.zeros(B, M, NT, device=device)
+    for a in range(M):
+        a2t[0, a, a % NT] = 1.0
+    feats = {
+        "ref_pos": torch.randn(B, M, 3, device=device),
+        "atom_to_token": a2t,
+        "atom_pad_mask": torch.ones(B, M, device=device),
+        "token_pad_mask": torch.ones(B, NT, device=device),
+    }
+    dc = {
+        "q": torch.randn(B, M, 128, device=device) * 0.5,
+        "c": torch.randn(B, M, 128, device=device) * 0.5,
+        "to_keys": lambda x: gather_keys(x, M // 32),
+        "atom_enc_bias": torch.randn(B, M // 32, 32, 128, 12, device=device) * 0.2,
+        "atom_dec_bias": torch.randn(B, M // 32, 32, 128, 12, device=device) * 0.2,
+        "token_trans_bias": torch.randn(B, NT, NT, 32, device=device) * 0.2,
+    }
+    s_trunk = torch.randn(B, NT, 384, device=device) * 0.5
+    s_inputs = torch.randn(B, NT, 384, device=device) * 0.5
+
+    with torch.no_grad():
+        torch.manual_seed(77)
+        torch.cuda.manual_seed_all(77)
+        ref = diff_mod.sample(
+            atom_mask=feats["atom_pad_mask"],
+            num_sampling_steps=3,
+            multiplicity=mult,
+            s_trunk=s_trunk,
+            s_inputs=s_inputs,
+            feats=feats,
+            diffusion_conditioning=dc,
+            use_kernels=False,
+            save_traj=False,
+        )["sample_atom_coords"]
+        ref_rng = torch.cuda.get_rng_state(device)
+
+        def boom_triton(*args, **kwargs):
+            raise RuntimeError("out of resource: shared memory")
+
+        monkeypatch.setattr(dit_mod, "fused_dit_forward", boom_triton)
+        torch.manual_seed(77)
+        torch.cuda.manual_seed_all(77)
+        got = diff_mod.sample(
+            atom_mask=feats["atom_pad_mask"],
+            num_sampling_steps=3,
+            multiplicity=mult,
+            s_trunk=s_trunk,
+            s_inputs=s_inputs,
+            feats=feats,
+            diffusion_conditioning=dc,
+            use_kernels=True,
+            save_traj=False,
+        )["sample_atom_coords"]
+        got_rng = torch.cuda.get_rng_state(device)
+
+    assert diff_mod._fast_diffusion_disabled is True
+    assert diff_mod._last_sample_fast_path_used is False
+    assert torch.equal(got, ref)
+    assert torch.equal(got_rng, ref_rng)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_low_smem_profile_atom_dit_and_triattn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise low_smem (99 KiB) kernel tile paths in BF16 and TF32 on real CUDA."""
+    from boltzgen.model.kernels import detect_gpu_profile, gpu_profile_from_specs
+    from boltzgen.model.kernels import atom as atom_mod
+    from boltzgen.model.kernels import dit as dit_mod
+    from boltzgen.model.kernels import triattn as tri_mod
+    from boltzgen.model.kernels.atom import (
+        fused_atom_decoder,
+        fused_atom_encoder,
+        get_packed_atom_weights,
+        prepare_atom_sample_pack,
+    )
+    from boltzgen.model.kernels.dit import (
+        fused_dit_forward,
+        get_packed_dit_weights,
+        prepare_token_bias,
+    )
+    from boltzgen.model.kernels.triattn import flash_triangle_attention
+    from boltzgen.model.modules.diffusion import DiffusionModule
+
+    device = torch.device("cuda")
+    real_prof = detect_gpu_profile(device)
+    if not real_prof.triton_supported:
+        pytest.skip("Ampere+ CUDA with Triton required")
+
+    low_prof = gpu_profile_from_specs(
+        "Simulated L4",
+        real_prof.cc,
+        24 * 1024**3,
+        99 * 1024,
+        bf16_mm_fp32=real_prof.bf16_mm_fp32_out,
+    )
+    monkeypatch.setattr(atom_mod, "detect_gpu_profile", lambda dev=None: low_prof)
+    monkeypatch.setattr(dit_mod, "detect_gpu_profile", lambda dev=None: low_prof)
+    monkeypatch.setattr(tri_mod, "detect_gpu_profile", lambda dev=None: low_prof)
+
+    torch.manual_seed(5)
+    # 1. Low-SMEM flash_triangle_attention (D=32 and D=64, bf16 and fp32)
+    for D in (32, 64):
+        for dt in (torch.bfloat16, torch.float32):
+            q = torch.randn(1, 8, 4, 24, D, device=device, dtype=dt)
+            k = torch.randn(1, 8, 4, 24, D, device=device, dtype=dt)
+            v = torch.randn(1, 8, 4, 24, D, device=device, dtype=dt)
+            b = torch.randn(1, 1, 4, 24, 24, device=device, dtype=torch.float32)
+            out = flash_triangle_attention(q, k, v, b)
+            assert torch.isfinite(out).all()
+
+    # 2. Low-SMEM atom encoder/decoder + DiT in both bf16 (if supported) and tf32
+    B, NT, M, mult = 1, 12, 64, 2
+    sm = DiffusionModule(
+        token_s=384,
+        atom_s=128,
+        atoms_per_window_queries=32,
+        atoms_per_window_keys=128,
+        sigma_data=16.0,
+        dim_fourier=256,
+        atom_encoder_depth=3,
+        atom_encoder_heads=4,
+        token_transformer_depth=2,
+        token_transformer_heads=16,
+        atom_decoder_depth=3,
+        atom_decoder_heads=4,
+        conditioning_transition_layers=1,
+    ).to(device).eval().requires_grad_(False)
+    with torch.no_grad():
+        for param in sm.parameters():
+            param.normal_(0.0, 0.03)
+    a2t = torch.zeros(B, M, NT, device=device)
+    for a in range(M):
+        a2t[0, a, a % NT] = 1.0
+    feats = {
+        "atom_to_token": a2t,
+        "atom_pad_mask": torch.ones(B, M, device=device),
+        "token_pad_mask": torch.ones(B, NT, device=device),
+    }
+    dc = {
+        "q": torch.randn(B, M, 128, device=device),
+        "c": torch.randn(B, M, 128, device=device),
+        "atom_enc_bias": torch.randn(B, M // 32, 32, 128, 12, device=device),
+        "atom_dec_bias": torch.randn(B, M // 32, 32, 128, 12, device=device),
+        "token_trans_bias": torch.randn(B, NT, NT, 32, device=device),
+    }
+    r_noisy = torch.randn(B * mult, M, 3, device=device)
+    s_cond = torch.randn(B, NT, 768, device=device)
+
+    precs = ("bf16", "tf32") if real_prof.bf16_mm_fp32_out else ("tf32",)
+    atom_w = get_packed_atom_weights(sm, device)
+    with torch.no_grad():
+        for prec in precs:
+            dit_w = get_packed_dit_weights(sm.token_transformer, device, prec=prec)
+            dit_pb = prepare_token_bias(
+                dc["token_trans_bias"], feats["token_pad_mask"], dit_w
+            )
+            pack = prepare_atom_sample_pack(sm, feats, dc, prec=prec)
+            a, q_skip = fused_atom_encoder(atom_w, pack, r_noisy, mult)
+            a_out = fused_dit_forward(dit_w, a, s_cond, dit_pb)
+            rup = fused_atom_decoder(
+                sm.atom_attention_decoder, atom_w, pack, a_out, q_skip, mult
+            )
+            assert torch.isfinite(rup).all()

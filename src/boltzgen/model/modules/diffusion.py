@@ -5,6 +5,8 @@ from __future__ import annotations
 from math import sqrt
 from math import exp
 from scipy.stats import norm
+import gc
+import logging
 import math
 
 import numpy as np
@@ -48,6 +50,8 @@ from boltzgen.model.modules.utils import (
     quaternion_to_matrix,
 )
 from scipy.stats import beta
+
+logger = logging.getLogger(__name__)
 
 
 def _rotations_from_quaternion_draws(o: torch.Tensor) -> torch.Tensor:
@@ -551,22 +555,24 @@ class AtomDiffusion(Module):
         multiplicity: int,
         network_condition_kwargs: dict,
         *,
-        use_graph: bool = True,
+        use_graph: Optional[bool] = None,
     ) -> Optional[dict]:
         """Fused Triton + boundary-step CUDA graph rollout for inference sampling.
 
         Returns ``None`` if any structural precondition does not match so the
         caller can fall back cleanly to the stock eager loop.
         """
+        from boltzgen.model.kernels import detect_gpu_profile
         from boltzgen.model.kernels.atom import (
             atom_fused_supported,
             get_packed_atom_weights,
+            invalidate_atom_cache,
             prepare_atom_sample_pack,
         )
         from boltzgen.model.kernels.dit import (
             dit_supported,
-            fused_dit_forward,
             get_packed_dit_weights,
+            invalidate_dit_cache,
             prepare_token_bias,
         )
         from boltzgen.model.kernels.kabsch import (
@@ -576,6 +582,9 @@ class AtomDiffusion(Module):
         )
 
         device = atom_mask.device
+        if getattr(self, "_fast_diffusion_disabled", False):
+            self._last_sample_fallback_reason = "fast_diffusion_disabled"
+            return None
         if self.training:
             self._last_sample_fallback_reason = "training"
             return None
@@ -611,177 +620,259 @@ class AtomDiffusion(Module):
             self._last_sample_fallback_reason = "kabsch_unsupported"
             return None
 
-        dit_weights = get_packed_dit_weights(self.score_model.token_transformer, device)
-        dit_pb = prepare_token_bias(
-            dc["token_trans_bias"], feats["token_pad_mask"], dit_weights
-        )
-        if dit_pb is None:
-            self._last_sample_fallback_reason = "dit_pb_none"
-            return None
-        atom_weights = get_packed_atom_weights(self.score_model, device)
-        atom_pack = prepare_atom_sample_pack(
-            self.score_model, feats, dc, prec=dit_weights.prec
-        )
-        if atom_pack is None:
-            self._last_sample_fallback_reason = "atom_pack_none"
-            return None
-
         S = int(sigmas.shape[0] - 1)
         if S < 1:
             self._last_sample_fallback_reason = "zero_steps"
             return None
 
-        # Precompute per-step schedule scalars on host once (zero per-step .item() syncs).
-        sig_list = sigmas.float().tolist()
-        gam_list = gammas.float().tolist()
-        ss_list = step_scales.float().tolist()
-        ns_list = noise_scales.float().tolist()
+        if use_graph is None:
+            use_graph = detect_gpu_profile(device).diffusion_use_cuda_graph
 
-        t_hat_np = np.empty(S, dtype=np.float32)
-        eps_scale_np = np.empty(S, dtype=np.float32)
-        recip_np = np.empty(S, dtype=np.float32)
-        coef_np = np.empty(S, dtype=np.float32)
-        c_in_np = np.empty(S, dtype=np.float32)
-        c_noise_np = np.empty(S, dtype=np.float32)
-        c_skip_np = np.empty(S, dtype=np.float32)
-        c_out_np = np.empty(S, dtype=np.float32)
-        sd = float(self.sigma_data)
-        sd2 = sd * sd
-        for k in range(S):
-            sigma_tm = float(sig_list[k])
-            sigma_t = float(sig_list[k + 1])
-            gamma = float(gam_list[k + 1])
-            ss = float(ss_list[k])
-            ns = float(ns_list[k])
-            th = sigma_tm * (1.0 + gamma)
-            # Preserve BoltzGen's exact double-noise_scale formula.
-            noise_var = (ns**2) * (th**2 - sigma_tm**2)
-            eps_s = ns * sqrt(max(noise_var, 0.0))
-            denom = sqrt(th * th + sd2)
-            t_hat_np[k] = np.float32(th)
-            eps_scale_np[k] = np.float32(eps_s)
-            recip_np[k] = np.float32(1.0 / th)
-            coef_np[k] = np.float32(ss * (sigma_t - th))
-            c_in_np[k] = np.float32(1.0 / denom)
-            c_noise_np[k] = np.float32(math.log(max(th / sd, 1e-20)) * 0.25)
-            c_skip_np[k] = np.float32(sd2 / (th * th + sd2))
-            c_out_np[k] = np.float32(th * sd / denom)
+        # Snapshot RNG before fast setup and step-0 kernel compilation so any
+        # OOM or Triton compiler/resource failure restores the exact stream and
+        # falls back seamlessly to the stock eager sampler.
+        cpu_rng_save = torch.get_rng_state()
+        cuda_rng_save = torch.cuda.get_rng_state(device)
 
-        f32 = dict(device=device, dtype=torch.float32)
-        eps_scale_tab = torch.from_numpy(eps_scale_np).to(**f32)
-        recip_tab = torch.from_numpy(recip_np).to(**f32)
-        coef_tab = torch.from_numpy(coef_np).to(**f32)
-        c_in_tab = torch.from_numpy(c_in_np).to(**f32)
-        c_noise_tab = torch.from_numpy(c_noise_np).to(**f32)
-        c_skip_tab = torch.from_numpy(c_skip_np).to(**f32)
-        c_out_tab = torch.from_numpy(c_out_np).to(**f32)
+        fallback_failed = False
+        fallback_oom = False
+        fallback_err = ""
+        dit_weights = dit_pb = atom_weights = atom_pack = None
+        s_base = r_chunk = tr_chunk = noise_chunk = q_buf = None
+        atom_coords = x0 = noisy0 = den0 = None
+        r_buf = det_buf = smin_buf = None
+        s_noisy = s_den = None
 
-        atom_mask_m = atom_mask.repeat_interleave(multiplicity, 0).float()
-        shape = (*atom_mask_m.shape, 3)
-        Bm, M, _ = shape
-        atom_mask_3d = atom_mask_m.unsqueeze(-1).contiguous()
-        inv_mask_sum = (1.0 / atom_mask_3d.sum(dim=1, keepdim=True)).contiguous()
-        align_weights_3d = (atom_mask_m * atom_mask_m).unsqueeze(-1).contiguous()
-        inv_align_w_sum = (
-            1.0 / align_weights_3d.sum(dim=1, keepdim=True)
-        ).contiguous()
+        try:
+            dit_weights = get_packed_dit_weights(
+                self.score_model.token_transformer, device
+            )
+            dit_pb = prepare_token_bias(
+                dc["token_trans_bias"], feats["token_pad_mask"], dit_weights
+            )
+            if dit_pb is None:
+                self._last_sample_fallback_reason = "dit_pb_none"
+                return None
+            atom_weights = get_packed_atom_weights(self.score_model, device)
+            atom_pack = prepare_atom_sample_pack(
+                self.score_model, feats, dc, prec=dit_weights.prec
+            )
+            if atom_pack is None:
+                self._last_sample_fallback_reason = "atom_pack_none"
+                return None
 
-        # Precompute step-invariant SingleConditioning prefix once on B=1.
-        with torch.no_grad():
-            s_base = self.score_model.single_conditioner.prepare_single_base(
-                s_trunk.float(), s_inputs.float()
+            # Precompute per-step schedule scalars on host once (zero per-step .item() syncs).
+            sig_list = sigmas.float().tolist()
+            gam_list = gammas.float().tolist()
+            ss_list = step_scales.float().tolist()
+            ns_list = noise_scales.float().tolist()
+
+            t_hat_np = np.empty(S, dtype=np.float32)
+            eps_scale_np = np.empty(S, dtype=np.float32)
+            recip_np = np.empty(S, dtype=np.float32)
+            coef_np = np.empty(S, dtype=np.float32)
+            c_in_np = np.empty(S, dtype=np.float32)
+            c_noise_np = np.empty(S, dtype=np.float32)
+            c_skip_np = np.empty(S, dtype=np.float32)
+            c_out_np = np.empty(S, dtype=np.float32)
+            sd = float(self.sigma_data)
+            sd2 = sd * sd
+            for k in range(S):
+                sigma_tm = float(sig_list[k])
+                sigma_t = float(sig_list[k + 1])
+                gamma = float(gam_list[k + 1])
+                ss = float(ss_list[k])
+                ns = float(ns_list[k])
+                th = sigma_tm * (1.0 + gamma)
+                # Preserve BoltzGen's exact double-noise_scale formula.
+                noise_var = (ns**2) * (th**2 - sigma_tm**2)
+                eps_s = ns * sqrt(max(noise_var, 0.0))
+                denom = sqrt(th * th + sd2)
+                t_hat_np[k] = np.float32(th)
+                eps_scale_np[k] = np.float32(eps_s)
+                recip_np[k] = np.float32(1.0 / th)
+                coef_np[k] = np.float32(ss * (sigma_t - th))
+                c_in_np[k] = np.float32(1.0 / denom)
+                c_noise_np[k] = np.float32(math.log(max(th / sd, 1e-20)) * 0.25)
+                c_skip_np[k] = np.float32(sd2 / (th * th + sd2))
+                c_out_np[k] = np.float32(th * sd / denom)
+
+            f32 = dict(device=device, dtype=torch.float32)
+            eps_scale_tab = torch.from_numpy(eps_scale_np).to(**f32)
+            recip_tab = torch.from_numpy(recip_np).to(**f32)
+            coef_tab = torch.from_numpy(coef_np).to(**f32)
+            c_in_tab = torch.from_numpy(c_in_np).to(**f32)
+            c_noise_tab = torch.from_numpy(c_noise_np).to(**f32)
+            c_skip_tab = torch.from_numpy(c_skip_np).to(**f32)
+            c_out_tab = torch.from_numpy(c_out_np).to(**f32)
+
+            atom_mask_m = atom_mask.repeat_interleave(multiplicity, 0).float()
+            shape = (*atom_mask_m.shape, 3)
+            Bm, M, _ = shape
+            atom_mask_3d = atom_mask_m.unsqueeze(-1).contiguous()
+            inv_mask_sum = (1.0 / atom_mask_3d.sum(dim=1, keepdim=True)).contiguous()
+            align_weights_3d = (atom_mask_m * atom_mask_m).unsqueeze(-1).contiguous()
+            inv_align_w_sum = (
+                1.0 / align_weights_3d.sum(dim=1, keepdim=True)
             ).contiguous()
 
-        # Chunked RNG predraw keeps Philox order identical to stock while capping VRAM.
-        chunk_len = min(S, 64)
-        aug = bool(self.coordinate_augmentation_inference)
-        r_chunk = (
-            torch.empty((chunk_len, multiplicity, 3, 3), **f32) if aug else None
-        )
-        tr_chunk = (
-            torch.empty((chunk_len, multiplicity, 1, 3), **f32) if aug else None
-        )
-        noise_chunk = torch.empty((chunk_len, Bm, M, 3), **f32)
-        q_buf = torch.empty((chunk_len, multiplicity, 4), **f32) if aug else None
+            # Precompute step-invariant SingleConditioning prefix once on B=1.
+            with torch.no_grad():
+                s_base = self.score_model.single_conditioner.prepare_single_base(
+                    s_trunk.float(), s_inputs.float()
+                ).contiguous()
 
-        def _fill_rng_chunk(count: int) -> None:
-            for j in range(count):
-                if aug:
-                    q_buf[j].copy_(torch.randn((multiplicity, 4), **f32))
-                    tr_chunk[j].copy_(torch.randn((multiplicity, 1, 3), **f32))
-                noise_chunk[j].copy_(torch.randn(shape, **f32))
-            if aug:
-                r_chunk[:count].copy_(
-                    _rotations_from_quaternion_draws(
-                        q_buf[:count].reshape(count * multiplicity, 4)
-                    ).reshape(count, multiplicity, 3, 3)
-                )
-
-        # Initial noise + first chunk (covering steps 0 .. chunk_len - 1).
-        atom_coords = sigmas[0].float() * torch.randn(shape, **f32)
-        _fill_rng_chunk(chunk_len)
-
-        r_buf = torch.empty((Bm, 3, 3), **f32)
-        det_buf = torch.empty((Bm,), **f32)
-        smin_buf = torch.empty((Bm,), **f32)
-
-        def _precond_step(
-            noisy_coords: torch.Tensor, idx_1d: torch.Tensor
-        ) -> torch.Tensor:
-            c_in = c_in_tab.index_select(0, idx_1d).view(1, 1, 1)
-            c_noise = c_noise_tab.index_select(0, idx_1d)  # [1]
-            c_skip = c_skip_tab.index_select(0, idx_1d).view(1, 1, 1)
-            c_out = c_out_tab.index_select(0, idx_1d).view(1, 1, 1)
-            r_update = self.score_model.forward_fast_step(
-                s_base=s_base,
-                r_noisy=c_in * noisy_coords,
-                times=c_noise,
-                dit_weights=dit_weights,
-                dit_pb=dit_pb,
-                atom_weights=atom_weights,
-                atom_pack=atom_pack,
-                multiplicity=multiplicity,
+            # Chunked RNG predraw keeps Philox order identical to stock while capping VRAM.
+            chunk_len = min(S, 64)
+            aug = bool(self.coordinate_augmentation_inference)
+            r_chunk = (
+                torch.empty((chunk_len, multiplicity, 3, 3), **f32) if aug else None
             )
-            return c_skip * noisy_coords + c_out * r_update
+            tr_chunk = (
+                torch.empty((chunk_len, multiplicity, 1, 3), **f32) if aug else None
+            )
+            noise_chunk = torch.empty((chunk_len, Bm, M, 3), **f32)
+            q_buf = torch.empty((chunk_len, multiplicity, 4), **f32) if aug else None
 
-        # Step 0 runs eagerly (also compiles & warms all Triton / cuBLAS kernels).
-        step_ctr = torch.zeros((1,), device=device, dtype=torch.long)
-        chunk_ctr = torch.zeros((1,), device=device, dtype=torch.long)
-        with torch.no_grad():
-            x0 = atom_coords - (atom_coords * atom_mask_3d).sum(
-                dim=1, keepdim=True
-            ) * inv_mask_sum
-            if aug:
-                x0 = torch.bmm(x0, r_chunk[0]) + tr_chunk[0]
-            noisy0 = x0 + eps_scale_tab[0] * noise_chunk[0]
-            den0 = _precond_step(noisy0, step_ctr)
+            def _fill_rng_chunk(count: int) -> None:
+                for j in range(count):
+                    if aug:
+                        q_buf[j].copy_(torch.randn((multiplicity, 4), **f32))
+                        tr_chunk[j].copy_(torch.randn((multiplicity, 1, 3), **f32))
+                    noise_chunk[j].copy_(torch.randn(shape, **f32))
+                if aug:
+                    r_chunk[:count].copy_(
+                        _rotations_from_quaternion_draws(
+                            q_buf[:count].reshape(count * multiplicity, 4)
+                        ).reshape(count, multiplicity, 3, 3)
+                    )
 
-            if S == 1:
-                aligned = weighted_rigid_align_fast(
-                    noisy0,
-                    den0,
-                    align_weights_3d,
-                    inv_align_w_sum,
-                    r_buf,
-                    det_buf,
-                    smin_buf,
+            # Initial noise + first chunk (covering steps 0 .. chunk_len - 1).
+            atom_coords = sigmas[0].float() * torch.randn(shape, **f32)
+            _fill_rng_chunk(chunk_len)
+
+            r_buf = torch.empty((Bm, 3, 3), **f32)
+            det_buf = torch.empty((Bm,), **f32)
+            smin_buf = torch.empty((Bm,), **f32)
+
+            def _precond_step(
+                noisy_coords: torch.Tensor, idx_1d: torch.Tensor
+            ) -> torch.Tensor:
+                c_in = c_in_tab.index_select(0, idx_1d).view(1, 1, 1)
+                c_noise = c_noise_tab.index_select(0, idx_1d)  # [1]
+                c_skip = c_skip_tab.index_select(0, idx_1d).view(1, 1, 1)
+                c_out = c_out_tab.index_select(0, idx_1d).view(1, 1, 1)
+                r_update = self.score_model.forward_fast_step(
+                    s_base=s_base,
+                    r_noisy=c_in * noisy_coords,
+                    times=c_noise,
+                    dit_weights=dit_weights,
+                    dit_pb=dit_pb,
+                    atom_weights=atom_weights,
+                    atom_pack=atom_pack,
+                    multiplicity=multiplicity,
                 )
-                dos = (aligned - den0) * recip_tab[0]
-                atom_coords_final = aligned + dos * coef_tab[0]
-                return {
-                    "sample_atom_coords": atom_coords_final,
-                    "coords_traj": [],
-                    "x0_coords_traj": [],
-                }
+                return c_skip * noisy_coords + c_out * r_update
 
-            # Static buffers for the boundary step graph (tail of k + head of k+1).
-            s_noisy = noisy0.clone()
-            s_den = den0.clone()
+            # Step 0 runs eagerly (also compiles & warms all Triton / cuBLAS kernels).
+            step_ctr = torch.zeros((1,), device=device, dtype=torch.long)
+            chunk_ctr = torch.zeros((1,), device=device, dtype=torch.long)
+            with torch.no_grad():
+                x0 = atom_coords - (atom_coords * atom_mask_3d).sum(
+                    dim=1, keepdim=True
+                ) * inv_mask_sum
+                if aug:
+                    x0 = torch.bmm(x0, r_chunk[0]) + tr_chunk[0]
+                noisy0 = x0 + eps_scale_tab[0] * noise_chunk[0]
+                den0 = _precond_step(noisy0, step_ctr)
 
-            # Warm Kabsch Triton kernel once outside capture.
-            cov_dummy = torch.eye(3, **f32).unsqueeze(0).expand(Bm, 3, 3).contiguous()
-            kabsch_rotation_device(cov_dummy, r_buf, det_buf, smin_buf)
+                if S == 1:
+                    aligned = weighted_rigid_align_fast(
+                        noisy0,
+                        den0,
+                        align_weights_3d,
+                        inv_align_w_sum,
+                        r_buf,
+                        det_buf,
+                        smin_buf,
+                    )
+                    dos = (aligned - den0) * recip_tab[0]
+                    atom_coords_final = aligned + dos * coef_tab[0]
+                    return {
+                        "sample_atom_coords": atom_coords_final,
+                        "coords_traj": [],
+                        "x0_coords_traj": [],
+                    }
 
+                # Static buffers for the boundary step graph (tail of k + head of k+1).
+                s_noisy = noisy0.clone()
+                s_den = den0.clone()
+
+                # Warm Kabsch Triton kernel once outside capture.
+                cov_dummy = (
+                    torch.eye(3, **f32).unsqueeze(0).expand(Bm, 3, 3).contiguous()
+                )
+                kabsch_rotation_device(cov_dummy, r_buf, det_buf, smin_buf)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, (ValueError, TypeError)):
+                raise
+            fallback_failed = True
+            fallback_oom = (
+                isinstance(exc, torch.cuda.OutOfMemoryError)
+                or "out of memory" in str(exc).lower()
+            )
+            fallback_err = str(exc)
+
+        if fallback_failed:
+            # Release fast-path tensors & caches outside the except block so
+            # traceback locals do not pin VRAM before stock diffusion retries.
+            del (
+                dit_weights,
+                dit_pb,
+                atom_weights,
+                atom_pack,
+                s_base,
+                r_chunk,
+                tr_chunk,
+                noise_chunk,
+                q_buf,
+                atom_coords,
+                x0,
+                noisy0,
+                den0,
+                r_buf,
+                det_buf,
+                smin_buf,
+                s_noisy,
+                s_den,
+            )
+            invalidate_dit_cache(self.score_model.token_transformer)
+            invalidate_atom_cache(self.score_model)
+            if fallback_oom:
+                self._last_sample_fallback_reason = f"fast_diffusion_oom:{fallback_err}"
+                logger.warning(
+                    "Fast Triton diffusion hit OOM during setup on %s; "
+                    "freeing caches and falling back to stock diffusion.",
+                    device,
+                )
+            else:
+                self._fast_diffusion_disabled = True
+                self._last_sample_fallback_reason = (
+                    f"fast_diffusion_error:{fallback_err}"
+                )
+                logger.warning(
+                    "Fast Triton diffusion unavailable on %s; falling back to "
+                    "stock diffusion: %s",
+                    device,
+                    fallback_err,
+                )
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.set_rng_state(cpu_rng_save)
+            torch.cuda.set_rng_state(cuda_rng_save, device)
+            return None
+
+        with torch.no_grad():
             def _graph_body() -> None:
                 aligned = weighted_rigid_align_fast(
                     s_noisy,

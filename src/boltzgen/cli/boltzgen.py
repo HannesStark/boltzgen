@@ -47,7 +47,7 @@ import sys
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from boltzgen.data.parse.table import read_metrics_table  # noqa: E402
@@ -1153,9 +1153,10 @@ class BinderDesignPipeline:
         device_capability = (
             torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
         )
+        is_rocm = getattr(torch.version, "hip", None) is not None
         use_kernels = None
         if args.use_kernels == "auto":
-            use_kernels = device_capability[0] >= 8
+            use_kernels = (not is_rocm) and device_capability[0] >= 8
         elif args.use_kernels == "true":
             use_kernels = True
         elif args.use_kernels == "false":
@@ -1163,6 +1164,12 @@ class BinderDesignPipeline:
         else:
             raise ValueError(f"Invalid use_kernels value: {args.use_kernels}")
         print(f"Using kernels: {use_kernels} [device capability: {device_capability}]")
+        try:
+            from boltzgen.model.kernels import detect_gpu_profile, format_gpu_profile
+
+            print(format_gpu_profile(detect_gpu_profile()))
+        except Exception:  # noqa: BLE001
+            pass
 
         protocol_config = protocol_configs[protocol]
         print(f"Config overrides for protocol {protocol}: {protocol_config}")

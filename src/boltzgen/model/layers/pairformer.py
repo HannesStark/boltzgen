@@ -139,10 +139,13 @@ class PairformerModule(nn.Module):
             and not torch.cuda.is_current_stream_capturing()
             and not torch.compiler.is_compiling()
         )
+        max_graphs = 0
         if can_graph:
-            from boltzgen.model.kernels import supports_triton_cuda
+            from boltzgen.model.kernels import detect_gpu_profile
 
-            can_graph = supports_triton_cuda(s.device, min_cc=8)
+            profile = detect_gpu_profile(s.device)
+            max_graphs = profile.pairformer_max_graphs
+            can_graph = profile.triton_supported and max_graphs > 0
 
         if can_graph:
             ac_on = torch.is_autocast_enabled("cuda")
@@ -170,8 +173,8 @@ class PairformerModule(nn.Module):
                     return self._run_layers(
                         s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
                     )
-                # Evict oldest graphs (keep at most 2 shapes resident).
-                while len(self._graph_order) >= 2:
+                # Evict oldest graphs according to detected GPU VRAM tier.
+                while len(self._graph_order) >= max_graphs:
                     old_key = self._graph_order.pop(0)
                     self._graph_cache.pop(old_key, None)
                 stream = self._capture_stream

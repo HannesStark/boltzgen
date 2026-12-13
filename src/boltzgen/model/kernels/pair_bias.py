@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import torch
 
-from boltzgen.model.kernels import supports_triton_cuda, triton_available
+from boltzgen.model.kernels import (
+    detect_gpu_profile,
+    supports_triton_cuda,
+    triton_available,
+)
 
 if triton_available():
     import triton
@@ -93,11 +97,13 @@ def fused_proj_z(
     ln: torch.nn.LayerNorm,
     lin: torch.nn.Linear,
     *,
-    bm: int = 64,
+    bm: int | None = None,
 ) -> torch.Tensor:
     """Compute ``Rearrange('b i j h -> b h i j')(lin(ln(z)))`` in one Triton pass."""
     B, N, N2, C = z.shape
     H = int(lin.weight.shape[0])
+    if bm is None:
+        bm = 32 if (C >= 256 and detect_gpu_profile(z.device).low_smem) else 64
     out = torch.empty((B, H, N, N2), dtype=torch.float32, device=z.device)
     M = N * N2
     w32 = (

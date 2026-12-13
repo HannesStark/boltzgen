@@ -13,14 +13,13 @@ See ``NOTICE.md`` and ``LICENSE.anthropic`` for provenance and licensing.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
 from boltzgen.model.kernels import (
-    supports_bf16_mm_fp32_out,
+    detect_gpu_profile,
     supports_triton_cuda,
     triton_available,
 )
@@ -454,7 +453,17 @@ def _nw(dim: int) -> int:
     return 4 if dim <= 1024 else 8
 
 
-def _flash_cfg(seq_len: int, prec: str) -> tuple[int, int, int, int]:
+def _flash_cfg(
+    seq_len: int, prec: str, *, low_smem: bool = False
+) -> tuple[int, int, int, int]:
+    if low_smem:
+        if prec == "ieee":
+            return (64, 32, 4, 1)
+        if seq_len <= 512:
+            return (32, 64, 2, 2 if prec == "bf16" else 1)
+        if prec == "bf16":
+            return (64, 128, 4, 1)
+        return (64, 64, 4, 1)
     if prec == "ieee":
         return (64, 32, 4, 2)
     if seq_len <= 512:
@@ -546,16 +555,7 @@ def dit_supported(tt: torch.nn.Module, device: torch.device) -> bool:
 
 
 def _choose_prec(device: torch.device) -> str:
-    env = os.environ.get("BOLTZGEN_DIFFUSION_PREC", "").strip().lower()
-    if env in ("bf16", "tf32", "ieee"):
-        if env == "bf16":
-            idx = device.index if device.index is not None else torch.cuda.current_device()
-            return "bf16" if supports_bf16_mm_fp32_out(idx) else "tf32"
-        return env
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    if supports_bf16_mm_fp32_out(idx):
-        return "bf16"
-    return "tf32"
+    return detect_gpu_profile(device).diffusion_prec
 
 
 def _dit_weight_version(tt: torch.nn.Module) -> tuple:
@@ -815,7 +815,8 @@ def fused_dit_forward(
             num_warps=nw_d,
         )
 
-    BQ, BKV, nw_attn, ns_attn = _flash_cfg(N, prec)
+    low_smem = detect_gpu_profile(x.device).low_smem
+    BQ, BKV, nw_attn, ns_attn = _flash_cfg(N, prec, low_smem=low_smem)
     PREC = 3 if prec == "bf16" else (1 if prec == "tf32" else 0)
     HID = weights.HID
     grid_attn = (triton.cdiv(N, BQ), weights.H, Bm)

@@ -16,6 +16,7 @@ import gc
 import hashlib
 import inspect
 import logging
+import os
 import sys
 import textwrap
 from types import FunctionType, MethodType
@@ -33,6 +34,57 @@ _SOURCE_HASHES = {
     "sample": "0046a1ab71e1c3418cdb9137c4dd5552fc595c2f762541648f436936f1363a98",
     "forward": "54fada346abf221ec26482aa52f27a7ab801766cbee9d92740a383049026ab56",
 }
+
+
+def _esmfold2_gpu_limits(
+    model, mode: str, *, requested_persist: bool
+) -> tuple[int, int, bool]:
+    """Choose VRAM-safe ESMFold2 CUDA graph token limits and trunk persistence.
+
+    Kept self-contained (no ``boltzgen.model.kernels`` import) because the
+    ESMFold2 worker runs inside an isolated ``python -I`` environment.
+    """
+    default_trunk = 512 if mode == "fused" else 256
+    disable_val = os.environ.get("BOLTZGEN_DISABLE_CUDA_GRAPHS", "").strip().lower()
+    enable_val = os.environ.get("BOLTZGEN_CUDA_GRAPHS", "").strip().lower()
+    if disable_val in ("1", "true", "yes", "on") or enable_val in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return (0, 0, False)
+    if getattr(torch.version, "hip", None) is not None:
+        return (0, 0, False)
+
+    device = None
+    try:
+        param = next(model.parameters())
+        device = param.device
+    except (StopIteration, AttributeError):
+        pass
+    if device is None:
+        if not torch.cuda.is_available():
+            return (default_trunk, 1024, requested_persist)
+        device = torch.device("cuda", torch.cuda.current_device())
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return (default_trunk, 1024, requested_persist)
+
+    try:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        vram_gb = float(torch.cuda.get_device_properties(idx).total_memory) / float(
+            1024**3
+        )
+    except Exception:  # noqa: BLE001
+        return (default_trunk, 1024, requested_persist)
+
+    if vram_gb >= 60.0:
+        return (default_trunk, 1024, requested_persist)
+    if vram_gb >= 36.0:
+        return (default_trunk, 512, requested_persist)
+    if vram_gb >= 20.0:
+        return (256, 256, False)
+    return (0, 0, False)
 
 
 @contextmanager
@@ -59,16 +111,21 @@ def acceleration_context(
         raise ValueError(
             "ESMFold2 acceleration request revision does not match this worker"
         )
-    # For the 4-loop trunk on the native backend, graph capture outweighs replay
-    # savings above 256 tokens. The 200-step diffusion denoiser amortizes
-    # capture within a single design up to 1024 tokens.
-    trunk_max_tokens = 512 if mode == "fused" else 256
-    diffusion_max_tokens = 1024
+    # Adapt graph token ceilings and trunk persistence to detected GPU VRAM:
+    # - >= 60 GiB: trunk <= 512 (fused) / 256 (auto), diffusion <= 1024, persist trunk
+    # - 36-59 GiB: diffusion <= 512, persist trunk
+    # - 20-35 GiB (L4 / 4090 / A10G): trunk <= 256, diffusion <= 256, no trunk persistence
+    # - < 20 GiB: graphs off (attention mask caching and async I/O remain active)
+    trunk_max_tokens, diffusion_max_tokens, persist_trunk = _esmfold2_gpu_limits(
+        model, mode, requested_persist=persist_across_requests
+    )
+    graphs_enabled = trunk_max_tokens > 0 or diffusion_max_tokens > 0
     controller = AcceleratedInference(
         model,
+        graphs=graphs_enabled,
         max_tokens=trunk_max_tokens,
         diffusion_max_tokens=diffusion_max_tokens,
-        persist_across_requests=persist_across_requests,
+        persist_across_requests=persist_trunk,
     )
     try:
         try:
@@ -517,6 +574,7 @@ class AcceleratedInference:
             del self.graphs[name]
             graph = None
         if graph is None:
+            capture_oom = False
             try:
                 if (
                     self.capture_stream is None
@@ -529,12 +587,16 @@ class AcceleratedInference:
                     if self.model is not None:
                         self.model._boltzgen_capture_stream = self.capture_stream
                 graph = _Graph(forward, kwargs, dynamic, self.capture_stream)
-            except RuntimeError as exc:
-                if not any(
-                    word in str(exc).lower()
-                    for word in ("capture", "graph", "out of memory")
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                is_oom = (
+                    isinstance(exc, torch.cuda.OutOfMemoryError)
+                    or "out of memory" in str(exc).lower()
+                )
+                if not is_oom and not any(
+                    word in str(exc).lower() for word in ("capture", "graph")
                 ):
                     raise
+                capture_oom = is_oom
                 self.disabled.add(name)
                 self.stats[f"{name}_fallbacks"] += 1
                 logger.warning(
@@ -543,7 +605,12 @@ class AcceleratedInference:
                     exc,
                 )
             if graph is None:
-                # Release a failed capture's traceback/buffers before eager retry.
+                # Release failed capture state (and any resident graphs on OOM)
+                # outside the except block before eager retry.
+                if capture_oom:
+                    self.graphs.clear()
+                    self.masks.clear()
+                    gc.collect()
                 torch.cuda.empty_cache()
                 return forward(**kwargs)
             self.graphs[name] = graph

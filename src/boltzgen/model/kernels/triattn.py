@@ -17,7 +17,11 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from boltzgen.model.kernels import device_cc, supports_triton_cuda, triton_available
+from boltzgen.model.kernels import (
+    detect_gpu_profile,
+    supports_triton_cuda,
+    triton_available,
+)
 
 _SUPPORTED_D = (16, 32, 64, 128)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -38,13 +42,29 @@ _SAFE_SINGLE_STAGE: Dict[str, Dict[int, Dict[str, int]]] = {
     "16bit": {
         16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
         32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
-        64: dict(BLOCK_M=64, BLOCK_N=64, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
+        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
         128: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
     },
     "fp32": {
         16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
         32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
-        64: dict(BLOCK_M=64, BLOCK_N=64, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
+        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
+        128: dict(BLOCK_M=32, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
+    },
+}
+# Tuned for GPUs with ~99-100 KiB opt-in shared memory per block
+# (Ampere sm_86 A10G/RTX 3090, Ada sm_89 L4/L40S/RTX 4090, Blackwell sm_120).
+_CONFIG_TABLE_LOW_SMEM: Dict[str, Dict[int, Dict[str, int]]] = {
+    "16bit": {
+        16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=2, ORDER=0),
+        32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=2, ORDER=0),
+        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
+        128: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
+    },
+    "fp32": {
+        16: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
+        32: dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=1, ORDER=0),
+        64: dict(BLOCK_M=64, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
         128: dict(BLOCK_M=32, BLOCK_N=32, ROWS=1, num_warps=4, num_stages=1, ORDER=0),
     },
 }
@@ -770,11 +790,12 @@ def _pick_config(D: int, dtype: torch.dtype, device: torch.device) -> Dict[str, 
     dclass = "fp32" if dtype == torch.float32 else "16bit"
     if _USE_SAFE_SETTINGS:
         return dict(_SAFE_SINGLE_STAGE[dclass][D])
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    cc = device_cc(idx)
-    by_cc = _CONFIG_BY_CC.get(cc, {}).get(dclass, {})
+    profile = detect_gpu_profile(device)
+    by_cc = _CONFIG_BY_CC.get(profile.cc, {}).get(dclass, {})
     if D in by_cc:
         return dict(by_cc[D])
+    if profile.low_smem:
+        return dict(_CONFIG_TABLE_LOW_SMEM[dclass][D])
     if dtype == torch.float32:
         return dict(_CONFIG_TABLE_F32[D])
     return dict(_CONFIG_TABLE[D])

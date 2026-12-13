@@ -1,4 +1,5 @@
 import bisect
+import gc
 from math import e
 
 import math
@@ -984,20 +985,58 @@ class Boltz(LightningModule):
                     print("\nRunning Structure Module.\n")
                 with torch.autocast("cuda", enabled=False):
                     if not self.inverse_fold:
-                        struct_out = self.structure_module.sample(
-                            s_trunk=s.float(),
-                            s_inputs=s_inputs.float(),
-                            feats=feats,
-                            num_sampling_steps=num_sampling_steps,
-                            atom_mask=feats["atom_pad_mask"].float(),
-                            multiplicity=diffusion_samples,
-                            diffusion_conditioning=diffusion_conditioning,
-                            step_scale=step_scale,
-                            noise_scale=noise_scale,
-                            inference_logging=self.inference_logging,
-                            use_kernels=self.use_kernels,
-                            save_traj=save_traj,
+                        pf_has_graphs = (
+                            not self.training
+                            and bool(getattr(self.pairformer_module, "_graph_cache", None))
                         )
+                        diff_cpu_rng = torch.get_rng_state() if pf_has_graphs else None
+                        diff_cuda_rng = (
+                            torch.cuda.get_rng_state(s.device)
+                            if (pf_has_graphs and s.is_cuda)
+                            else None
+                        )
+                        diff_oom_retry = False
+                        try:
+                            struct_out = self.structure_module.sample(
+                                s_trunk=s.float(),
+                                s_inputs=s_inputs.float(),
+                                feats=feats,
+                                num_sampling_steps=num_sampling_steps,
+                                atom_mask=feats["atom_pad_mask"].float(),
+                                multiplicity=diffusion_samples,
+                                diffusion_conditioning=diffusion_conditioning,
+                                step_scale=step_scale,
+                                noise_scale=noise_scale,
+                                inference_logging=self.inference_logging,
+                                use_kernels=self.use_kernels,
+                                save_traj=save_traj,
+                            )
+                        except torch.cuda.OutOfMemoryError:
+                            if not pf_has_graphs:
+                                raise
+                            diff_oom_retry = True
+                        if diff_oom_retry:
+                            self.pairformer_module.invalidate_graph_cache()
+                            gc.collect()
+                            if s.is_cuda:
+                                torch.cuda.empty_cache()
+                            torch.set_rng_state(diff_cpu_rng)
+                            if diff_cuda_rng is not None:
+                                torch.cuda.set_rng_state(diff_cuda_rng, s.device)
+                            struct_out = self.structure_module.sample(
+                                s_trunk=s.float(),
+                                s_inputs=s_inputs.float(),
+                                feats=feats,
+                                num_sampling_steps=num_sampling_steps,
+                                atom_mask=feats["atom_pad_mask"].float(),
+                                multiplicity=diffusion_samples,
+                                diffusion_conditioning=diffusion_conditioning,
+                                step_scale=step_scale,
+                                noise_scale=noise_scale,
+                                inference_logging=self.inference_logging,
+                                use_kernels=self.use_kernels,
+                                save_traj=save_traj,
+                            )
                     else:
                         struct_out = self.structure_module.sample(
                             s=s,
@@ -1064,8 +1103,13 @@ class Boltz(LightningModule):
                 assert len(feats["coords"].shape) == 3
 
         if self.confidence_prediction:
-            dict_out.update(
-                self.confidence_module(
+            pf_has_graphs = (
+                not self.training
+                and bool(getattr(self.pairformer_module, "_graph_cache", None))
+            )
+            conf_oom_retry = False
+            try:
+                conf_out = self.confidence_module(
                     s_inputs=s_inputs.detach(),
                     s=s.detach(),
                     z=z.detach(),
@@ -1076,7 +1120,27 @@ class Boltz(LightningModule):
                     run_sequentially=run_confidence_sequentially,
                     use_kernels=self.use_kernels,
                 )
-            )
+            except torch.cuda.OutOfMemoryError:
+                if not pf_has_graphs:
+                    raise
+                conf_oom_retry = True
+            if conf_oom_retry:
+                self.pairformer_module.invalidate_graph_cache()
+                gc.collect()
+                if s.is_cuda:
+                    torch.cuda.empty_cache()
+                conf_out = self.confidence_module(
+                    s_inputs=s_inputs.detach(),
+                    s=s.detach(),
+                    z=z.detach(),
+                    x_pred=(dict_out["sample_atom_coords"].detach()),
+                    feats=feats,
+                    pred_distogram_logits=(dict_out["pdistogram"][:, :, :, 0].detach()),
+                    multiplicity=diffusion_samples,
+                    run_sequentially=run_confidence_sequentially,
+                    use_kernels=self.use_kernels,
+                )
+            dict_out.update(conf_out)
 
         if self.affinity_prediction:
             pad_token_mask = feats["token_pad_mask"][0]

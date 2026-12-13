@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 import math
 from typing import Callable, List, Optional, Tuple
 
@@ -268,18 +269,46 @@ def _attention(
     return a
 
 
+logger = logging.getLogger(__name__)
+_FLASH_TRIATTN_DISABLED = False
+
+
 @torch.compiler.disable
 def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
-    from boltzgen.model.kernels.triattn import (
-        flash_triangle_attention,
-        flash_triattn_supported,
-    )
-
-    if flash_triattn_supported(q, k, v, tri_bias):
-        return flash_triangle_attention(
-            q, k, v, tri_bias, mask=mask, scale=scale
+    global _FLASH_TRIATTN_DISABLED
+    if not _FLASH_TRIATTN_DISABLED:
+        from boltzgen.model.kernels.triattn import (
+            flash_triangle_attention,
+            flash_triattn_supported,
         )
-    from cuequivariance_torch.primitives.triangle import triangle_attention
+
+        if flash_triattn_supported(q, k, v, tri_bias):
+            try:
+                return flash_triangle_attention(
+                    q, k, v, tri_bias, mask=mask, scale=scale
+                )
+            except Exception as exc:  # noqa: BLE001
+                if (
+                    isinstance(
+                        exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError)
+                    )
+                    or "out of memory" in str(exc).lower()
+                ):
+                    raise
+                _FLASH_TRIATTN_DISABLED = True
+                logger.warning(
+                    "Triton flash triangle attention unavailable; falling back: %s",
+                    exc,
+                )
+    try:
+        from cuequivariance_torch.primitives.triangle import triangle_attention
+    except ImportError:
+        biases = [tri_bias]
+        if mask is not None:
+            zero = torch.zeros((), dtype=tri_bias.dtype, device=q.device)
+            neg_inf = torch.full((), -1e9, dtype=tri_bias.dtype, device=q.device)
+            biases = [torch.where(mask, zero, neg_inf), tri_bias]
+        return _attention(q * scale, k, v, biases)
 
     return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
 

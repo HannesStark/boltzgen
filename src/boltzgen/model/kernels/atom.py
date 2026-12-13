@@ -15,7 +15,11 @@ from typing import Dict, Optional
 
 import torch
 
-from boltzgen.model.kernels import supports_triton_cuda, triton_available
+from boltzgen.model.kernels import (
+    detect_gpu_profile,
+    supports_triton_cuda,
+    triton_available,
+)
 
 D = 128
 HEADS = 4
@@ -26,7 +30,7 @@ HID = 256
 DTOK = 768
 INV_SQRT_HD = 1.0 / math.sqrt(HD)
 
-_CFG = {
+_CFG_HIGH_SMEM = {
     "BM_A": 64,
     "WARPS_A": 4,
     "BM_C": 64,
@@ -34,7 +38,24 @@ _CFG = {
     "WARPS_C": 4,
     "WARPS_B": 2,
     "BD_SEG": 256,
+    "STAGES": None,
 }
+# Fits comfortably inside 99 KiB opt-in SMEM (sm_86/sm_89/sm_120) in both BF16 and TF32/IEEE.
+_CFG_LOW_SMEM = {
+    "BM_A": 32,
+    "WARPS_A": 4,
+    "BM_C": 32,
+    "BC": 32,
+    "WARPS_C": 4,
+    "WARPS_B": 2,
+    "BD_SEG": 256,
+    "STAGES": 1,
+}
+_CFG = _CFG_HIGH_SMEM
+
+
+def _atom_cfg(device: torch.device) -> dict:
+    return _CFG_LOW_SMEM if detect_gpu_profile(device).low_smem else _CFG_HIGH_SMEM
 
 if triton_available():
     import triton
@@ -706,10 +727,12 @@ def _run_fused_atom_layers(
     Kw: int,
     prec: str,
     tail_fn,
+    cfg: dict,
 ) -> None:
     PREC, LOWP = _prec_args(prec)
     LD = int(bias.shape[-1])
-    BM_C, BC = _CFG["BM_C"], _CFG["BC"]
+    BM_C, BC = cfg["BM_C"], cfg["BC"]
+    stage_kw = {"num_stages": cfg["STAGES"]} if cfg["STAGES"] is not None else {}
     grid_attn = (R // WQ, HEADS)
     grid_c = (triton.cdiv(R, BM_C),)
     obf_qkv = qkv.dtype == torch.bfloat16
@@ -734,7 +757,8 @@ def _run_fused_atom_layers(
             PREC=PREC,
             LOWP=LOWP,
             OBF=obf_ob,
-            num_warps=_CFG["WARPS_B"],
+            num_warps=cfg["WARPS_B"],
+            **stage_kw,
         )
         if i < 2:
             nlw = _lw_for(part_weights[i + 1], part_hoists[i + 1], prec)
@@ -772,7 +796,8 @@ def _run_fused_atom_layers(
                 OBF=obf_qkv,
                 BM=BM_C,
                 BC=BC,
-                num_warps=_CFG["WARPS_C"],
+                num_warps=cfg["WARPS_C"],
+                **stage_kw,
             )
         else:
             tail_fn(lw)
@@ -795,6 +820,8 @@ def fused_atom_encoder(
     prec = pack.prec
     PREC, LOWP = _prec_args(prec)
     dev = r_noisy.device
+    cfg = _atom_cfg(dev)
+    stage_kw = {"num_stages": cfg["STAGES"]} if cfg["STAGES"] is not None else {}
     act = torch.bfloat16 if prec == "bf16" else torch.float32
 
     x = torch.empty((R, D), dtype=torch.float32, device=dev)
@@ -806,7 +833,7 @@ def fused_atom_encoder(
 
     pos = r_noisy.reshape(R, 3).contiguous().float()
     lw0 = _lw_for(weights["enc"][0], pack.enc_hoists[0], prec)
-    BM_A = _CFG["BM_A"]
+    BM_A = cfg["BM_A"]
     _k_adaln_qkvg[(triton.cdiv(R, BM_A),)](
         x,
         pack.q0,
@@ -831,11 +858,12 @@ def fused_atom_encoder(
         LOWP=LOWP,
         OBF=(act == torch.bfloat16),
         BM=BM_A,
-        num_warps=_CFG["WARPS_A"],
+        num_warps=cfg["WARPS_A"],
+        **stage_kw,
     )
 
     watt = weights["WATT_bf16"] if prec == "bf16" else weights["WATT"]
-    BM_C, BC = _CFG["BM_C"], _CFG["BC"]
+    BM_C, BC = cfg["BM_C"], cfg["BC"]
     grid_c = (triton.cdiv(R, BM_C),)
 
     def _tail(lw: dict) -> None:
@@ -873,7 +901,8 @@ def fused_atom_encoder(
             OBF=(act == torch.bfloat16),
             BM=BM_C,
             BC=BC,
-            num_warps=_CFG["WARPS_C"],
+            num_warps=cfg["WARPS_C"],
+            **stage_kw,
         )
 
     _run_fused_atom_layers(
@@ -891,9 +920,10 @@ def fused_atom_encoder(
         Kw,
         prec,
         _tail,
+        cfg,
     )
 
-    BD_SEG = _CFG["BD_SEG"]
+    BD_SEG = cfg["BD_SEG"]
     _k_segmean[(B * m * NT, DTOK // BD_SEG)](
         qa,
         pack.order,
@@ -925,6 +955,8 @@ def fused_atom_decoder(
     prec = pack.prec
     PREC, LOWP = _prec_args(prec)
     dev = a.device
+    cfg = _atom_cfg(dev)
+    stage_kw = {"num_stages": cfg["STAGES"]} if cfg["STAGES"] is not None else {}
     act = torch.bfloat16 if prec == "bf16" else torch.float32
 
     with torch.autocast("cuda", enabled=False):
@@ -938,7 +970,7 @@ def fused_atom_decoder(
 
     qskip = q_skip.reshape(R, D).contiguous()
     lw0 = _lw_for(weights["dec"][0], pack.dec_hoists[0], prec)
-    BM_A = _CFG["BM_A"]
+    BM_A = cfg["BM_A"]
     _k_adaln_qkvg[(triton.cdiv(R, BM_A),)](
         x,
         x,
@@ -963,10 +995,11 @@ def fused_atom_decoder(
         LOWP=LOWP,
         OBF=(act == torch.bfloat16),
         BM=BM_A,
-        num_warps=_CFG["WARPS_A"],
+        num_warps=cfg["WARPS_A"],
+        **stage_kw,
     )
 
-    BM_C, BC = _CFG["BM_C"], _CFG["BC"]
+    BM_C, BC = cfg["BM_C"], cfg["BC"]
     grid_c = (triton.cdiv(R, BM_C),)
 
     def _tail(lw: dict) -> None:
@@ -1004,7 +1037,8 @@ def fused_atom_decoder(
             OBF=(act == torch.bfloat16),
             BM=BM_C,
             BC=BC,
-            num_warps=_CFG["WARPS_C"],
+            num_warps=cfg["WARPS_C"],
+            **stage_kw,
         )
 
     _run_fused_atom_layers(
@@ -1022,5 +1056,6 @@ def fused_atom_decoder(
         Kw,
         prec,
         _tail,
+        cfg,
     )
     return rup.view(B * m, M, 3)
