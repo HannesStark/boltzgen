@@ -295,7 +295,9 @@ class CoordinateConditioning(Module):
             fourier_to_single = self.fourier_to_single(normed_fourier)
             s = rearrange(fourier_to_single, "b d -> b 1 d") + s
 
-        with torch.autocast(device_type=feats["ref_pos"].device.type, enabled=False):
+        with torch.autocast(
+            device_type=_autocast_device_type(feats["ref_pos"]), enabled=False
+        ):
             atom_mask = feats["atom_pad_mask"].bool()
             atom_ref_pos = feats["ref_pos"]
             atom_uid = feats["ref_space_uid"]
@@ -398,6 +400,11 @@ class DistanceTokenEncoder(Module):
         return distance_token_bias
 
 
+def _autocast_device_type(tensor: torch.Tensor) -> str:
+    dev_type = tensor.device.type
+    return dev_type if dev_type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+
+
 def get_indexing_matrix(K, W, H, device):
     assert W % 2 == 0
     assert H % (W // 2) == 0
@@ -485,7 +492,9 @@ class AtomEncoder(Module):
         z=None,  # Float['bm n n tz'],
         use_kernels: bool = False,
     ):
-        with torch.autocast(device_type=feats["ref_pos"].device.type, enabled=False):
+        with torch.autocast(
+            device_type=_autocast_device_type(feats["ref_pos"]), enabled=False
+        ):
             B, N, _ = feats["ref_pos"].shape
             atom_mask = feats["atom_pad_mask"].bool()  # Bool['b m'],
 
@@ -517,7 +526,7 @@ class AtomEncoder(Module):
                 single_to_keys, indexing_matrix=keys_indexing_matrix, W=W, H=H
             )
 
-        with torch.autocast(device_type=c.device.type, enabled=False):
+        with torch.autocast(device_type=_autocast_device_type(c), enabled=False):
             atom_ref_pos_queries = atom_ref_pos.view(B, K, W, 1, 3)
             atom_ref_pos_keys = to_keys(atom_ref_pos).view(B, K, 1, H, 3)
 
@@ -685,8 +694,8 @@ class AtomAttentionEncoder(Module):
             to_keys=to_keys,
         )
 
-        with torch.autocast(device_type=q.device.type, enabled=False):
-            q_to_a = self.atom_to_token_trans(q).float()
+        with torch.autocast(device_type=_autocast_device_type(q), enabled=False):
+            q_to_a = self.atom_to_token_trans(q.float()).float()
             atom_to_token = feats["atom_to_token"].float()
             atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
             atom_to_token_mean = atom_to_token / (
@@ -750,7 +759,7 @@ class AtomAttentionDecoder(Module):
         to_keys,
         multiplicity=1,
     ):
-        with torch.autocast(device_type=a.device.type, enabled=False):
+        with torch.autocast(device_type=_autocast_device_type(a), enabled=False):
             atom_to_token = feats["atom_to_token"].float()
             atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
 

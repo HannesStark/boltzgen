@@ -565,11 +565,11 @@ class Filter(Task):
     def _rank_metric_column(
         self, values: pd.Series, num_passed: np.ndarray
     ) -> np.ndarray:
-        vals_np = (
-            pd.to_numeric(values, errors="coerce")
-            .fillna(-np.inf)
-            .to_numpy(dtype=np.float64)
-        )
+        if pd.api.types.is_bool_dtype(values):
+            numeric_vals = values.astype("float64")
+        else:
+            numeric_vals = pd.to_numeric(values, errors="coerce")
+        vals_np = numeric_vals.fillna(-np.inf).to_numpy(dtype=np.float64)
         n_rows = len(vals_np)
         order = np.lexsort((-vals_np, -num_passed))
         sorted_passed = num_passed[order]

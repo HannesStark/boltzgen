@@ -23,6 +23,7 @@ from boltzgen.data.data import (
     convert_atom_name,
     convert_ccd,
     elem_from_name,
+    is_fake_or_mask_atom_name,
 )
 from boltzgen.data.mol import (
     get_amino_acids_symmetries,
@@ -1234,7 +1235,7 @@ def process_atom_features(
         token_atoms_conformer = []
         token_atoms_chirality = []
         for atom in token_atoms:
-            if const.fake_element in atom["name"]:
+            if is_fake_or_mask_atom_name(atom["name"], int(token["mol_type"])):
                 token_atoms_element.append(const.fake_element_id)
                 token_atoms_charge.append(0)
                 token_atoms_conformer.append(token_atoms_conformer[1])  # CA coord

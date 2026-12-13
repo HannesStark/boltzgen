@@ -65,10 +65,12 @@ def to_mmcif(
     chain_to_entity_id = {}
     entity_key_to_id = {}
     entity_counter = 1
-    old_to_new_chainid = map_chain_names_unique(structure.chains, strip_digits=True)
-    for chain in structure.chains:
-        old_chainid = chain["name"].item()
-        new_chainid = old_to_new_chainid[old_chainid]
+    mapped_chain_ids = map_chain_names_unique(structure.chains, strip_digits=True)
+    old_to_new_chainid = {
+        chain["name"].item(): new_id
+        for chain, new_id in zip(structure.chains, mapped_chain_ids)
+    }
+    for chain, new_chainid in zip(structure.chains, mapped_chain_ids):
 
         residues = structure.residues[
             chain["res_idx"] : chain["res_idx"] + chain["res_num"]
@@ -107,9 +109,7 @@ def to_mmcif(
         chain_to_entity_id[new_chainid] = entity_key_to_id[entity_key]
 
     label_seq_dict = defaultdict(list)
-    for chain in structure.chains:
-        old_chainid = chain["name"].item()
-        chain_id = old_to_new_chainid[old_chainid]
+    for chain, chain_id in zip(structure.chains, mapped_chain_ids):
 
         gemmi_chain = gemmi.Chain(chain_id)
 

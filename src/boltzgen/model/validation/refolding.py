@@ -17,7 +17,7 @@ from pytorch_lightning import LightningModule
 from boltzgen.data import const
 from boltzgen.model.validation import design
 from boltzgen.task.analyze.analyze import Analyze
-from boltzgen.task.predict.data_from_generated import collate
+from boltzgen.task.predict.data_from_generated import DataFetchException, collate
 from boltzgen.task.predict.writer import AffinityWriter, FoldingWriter
 
 
@@ -204,6 +204,10 @@ class RefoldingValidator(design.DesignValidator):
         if logname == "val_ligand" and self.ligand_plip:
             self.analyze_task.noncovalents_original = True
 
+        total_load_dur = 0.0
+        total_fold_dur = 0.0
+        total_aff_dur = 0.0
+
         for n in range(n_samples):
             start = time.time()
             id_n = batch["id"][n] if n < len(batch["id"]) else batch["id"][0]
@@ -216,19 +220,19 @@ class RefoldingValidator(design.DesignValidator):
                 f"sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{id_n}"
             )
             cif_path = Path(self.design_dir) / f"{sample_id}.cif"
-            sample = self.analyze_task.data.predict_set.get_feat(
-                cif_path,
-                design_mask=dm_n.cpu().numpy(),
-            )
+            try:
+                sample = self.analyze_task.data.predict_set.get_feat(
+                    cif_path,
+                    design_mask=dm_n.cpu().numpy(),
+                )
+            except DataFetchException:
+                total_load_dur += time.time() - start
+                continue
             batch_gen = collate([sample])
             self.analyze_task.data.transfer_batch_to_device(
                 batch_gen, device=model.device, dataloader_idx=None
             )
-            model.log(
-                f"{logname}/loading_data_for_folding_dur",
-                time.time() - start,
-                sync_dist=True,
-            )
+            total_load_dur += time.time() - start
 
             start = time.time()
             refolded = self.folding_model.predict_step(batch_gen, batch_idx=batch_idx)
@@ -244,6 +248,7 @@ class RefoldingValidator(design.DesignValidator):
                     batch_idx=batch_idx,
                     dataloader_idx=None,
                 )
+                total_fold_dur += time.time() - start
                 continue
 
             # Affinity prediction
@@ -252,10 +257,21 @@ class RefoldingValidator(design.DesignValidator):
                 aff_pred = self.affinity_model.predict_step(
                     batch_gen, batch_idx=batch_idx
                 )
-
-                for k, v in aff_pred.items():
-                    if k not in ("exception", "skip") and k not in refolded:
-                        refolded[k] = v
+                aff_failed = (
+                    aff_pred.get("exception") is True or aff_pred.get("skip") is True
+                )
+                if aff_failed:
+                    # Remove any stale affinity archive so Analyze cannot reuse
+                    # an earlier run's score after a failed prediction.
+                    (
+                        Path(design_dir)
+                        / const.affinity_dirname
+                        / f"{sample_id}.npz"
+                    ).unlink(missing_ok=True)
+                else:
+                    for k, v in aff_pred.items():
+                        if k not in ("exception", "skip") and k not in refolded:
+                            refolded[k] = v
 
                 self.aff_writer.write_on_batch_end(
                     trainer=None,
@@ -266,9 +282,10 @@ class RefoldingValidator(design.DesignValidator):
                     batch_idx=batch_idx,
                     dataloader_idx=None,
                 )
-                model.log(
-                    f"{logname}/affinity_dur", time.time() - start_aff, sync_dist=True
-                )
+                total_aff_dur += time.time() - start_aff
+                if aff_failed:
+                    total_fold_dur += time.time() - start
+                    continue
 
             self.writer.write_on_batch_end(
                 trainer=None,
@@ -280,7 +297,7 @@ class RefoldingValidator(design.DesignValidator):
                 dataloader_idx=None,
             )
 
-            model.log(f"{logname}/folding_dur", time.time() - start, sync_dist=True)
+            total_fold_dur += time.time() - start
 
             analyzed_sample_id = self.analyze_task.compute_metrics(
                 sample_id=sample_id,
@@ -312,6 +329,16 @@ class RefoldingValidator(design.DesignValidator):
             if metrics is not None:
                 self.all_refold_metrics[logname].append(metrics)
                 self.all_refolding_data[logname].append(data)
+
+        # Log durations once per batch so all DDP ranks execute identical sync_dist calls.
+        model.log(
+            f"{logname}/loading_data_for_folding_dur",
+            total_load_dur,
+            sync_dist=True,
+        )
+        model.log(f"{logname}/folding_dur", total_fold_dur, sync_dist=True)
+        if self.affinity_model is not None:
+            model.log(f"{logname}/affinity_dur", total_aff_dur, sync_dist=True)
 
     def on_epoch_end(self, model):
         # Cleanup

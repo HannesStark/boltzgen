@@ -422,8 +422,15 @@ class ConfidenceHeads(nn.Module):
                 .reshape(1, 1, -1)
                 .to(resolved_logits.device)
             )
+            atoms_per_token = feats["atom_to_token"].sum(1)
+            max_atoms_observed = int(atoms_per_token.max().item()) if atoms_per_token.numel() > 0 else 0
+            if max_atoms_observed > self.max_num_atoms_per_token:
+                raise ValueError(
+                    f"Token has {max_atoms_observed} atoms, exceeding "
+                    f"ConfidenceHeads.max_num_atoms_per_token={self.max_num_atoms_per_token}."
+                )
             max_num_atoms_mask = (
-                feats["atom_to_token"].sum(1).unsqueeze(-1) > arange_max_num_atoms
+                atoms_per_token.unsqueeze(-1) > arange_max_num_atoms
             )
             B_feat = feats["atom_pad_mask"].shape[0]
             A_pad = feats["atom_pad_mask"].shape[1]
@@ -444,9 +451,11 @@ class ConfidenceHeads(nn.Module):
             complex_plddt = (plddt * atom_pad_mask).sum(dim=-1) / atom_pad_mask.sum(
                 dim=-1
             )
-            token_type = feats["mol_type"].float()
-            atom_to_token = feats["atom_to_token"].float()
-            chain_id_token = feats["asym_id"].float()
+            token_type = feats["mol_type"].float().repeat_interleave(multiplicity, 0)
+            atom_to_token = (
+                feats["atom_to_token"].float().repeat_interleave(multiplicity, 0)
+            )
+            chain_id_token = feats["asym_id"].float().repeat_interleave(multiplicity, 0)
             atom_type = torch.bmm(atom_to_token, token_type.unsqueeze(-1)).squeeze(-1)
             is_ligand_atom = (atom_type == const.chain_type_ids["NONPOLYMER"]).float()
             d_atom = torch.cdist(x_pred, x_pred)
@@ -577,8 +586,10 @@ class ConfidenceHeads(nn.Module):
             is_chain_design_token[:, :, None] * is_target_token[:, None, :]
             + is_target_token[:, :, None] * is_chain_design_token[:, None, :]
         )
+        chain_inter_count = target_designchain_inter_mask.sum(dim=(1, 2))
+        has_chain_inter = has_design_sample & (chain_inter_count > 0)
         interaction_pae = (pae * target_designchain_inter_mask).sum(dim=(1, 2)) / (
-            target_designchain_inter_mask.sum(dim=(1, 2)) + 1e-5
+            chain_inter_count + 1e-5
         )
         min_interaction_pae = torch.amin(
             pae + (1 - target_designchain_inter_mask) * 100000, dim=(1, 2)
@@ -589,8 +600,10 @@ class ConfidenceHeads(nn.Module):
             is_design_token[:, :, None] * is_target_token[:, None, :]
             + is_target_token[:, :, None] * is_design_token[:, None, :]
         )
+        design_inter_count = target_design_inter_mask.sum(dim=(1, 2))
+        has_design_inter = has_design_sample & (design_inter_count > 0)
         design_to_target_pae = (pae * target_design_inter_mask).sum(dim=(1, 2)) / (
-            target_design_inter_mask.sum(dim=(1, 2)) + 1e-5
+            design_inter_count + 1e-5
         )
         min_design_to_target_pae = torch.amin(
             pae + (1 - target_design_inter_mask) * 100000, dim=(1, 2)
@@ -609,13 +622,17 @@ class ConfidenceHeads(nn.Module):
             complex_iplddt=complex_iplddt,
             complex_pde=complex_pde,
             complex_ipde=complex_ipde,
-            interaction_pae=interaction_pae,
-            design_to_target_pae=design_to_target_pae,
+            interaction_pae=torch.where(
+                has_chain_inter, interaction_pae, nan_pae
+            ),
+            design_to_target_pae=torch.where(
+                has_design_inter, design_to_target_pae, nan_pae
+            ),
             min_design_to_target_pae=torch.where(
-                has_design_sample, min_design_to_target_pae, nan_pae
+                has_design_inter, min_design_to_target_pae, nan_pae
             ),
             min_interaction_pae=torch.where(
-                has_design_sample, min_interaction_pae, nan_pae
+                has_chain_inter, min_interaction_pae, nan_pae
             ),
         )
 

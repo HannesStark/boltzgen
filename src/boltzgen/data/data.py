@@ -239,15 +239,23 @@ def is_fake_or_mask_atom_name(atom_name: str, mol_type: int) -> bool:
     )
 
 
+def _iter_chain_id_candidates():
+    """Yield unique chain IDs: Z..A, 9..0, AA..ZZ, AAA..ZZZ."""
+    yield from reversed(string.ascii_uppercase)
+    yield from reversed(string.digits)
+    for a in string.ascii_uppercase:
+        for b in string.ascii_uppercase:
+            yield a + b
+    for a in string.ascii_uppercase:
+        for b in string.ascii_uppercase:
+            for c in string.ascii_uppercase:
+                yield a + b + c
+
+
 def map_chain_names_unique(
     chains, *, strip_digits: bool = True, first_char_only: bool = False
-) -> dict[str, str]:
-    """Map raw chain names to unique output chain IDs, extending past 36 chains."""
-    pool = (
-        list(reversed(string.ascii_uppercase))
-        + list(reversed(string.digits))
-        + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
-    )
+) -> list[str]:
+    """Map chains positionally to unique output chain IDs (supporting duplicate raw names and >702 chains)."""
 
     def _base_name(raw: str) -> str:
         if first_char_only:
@@ -261,21 +269,20 @@ def map_chain_names_unique(
     preferred = [_base_name(raw) for raw in raw_ids]
     preferred_set = set(preferred)
     used: set[str] = set()
-    mapping: dict[str, str] = {}
-    pool_idx = 0
-    for old_id, base in zip(raw_ids, preferred):
+    mapped: list[str] = []
+    candidates = _iter_chain_id_candidates()
+    for base in preferred:
         new_id = base
         if not new_id or new_id in used:
-            while pool_idx < len(pool) and (
-                pool[pool_idx] in preferred_set or pool[pool_idx] in used
-            ):
-                pool_idx += 1
-            if pool_idx < len(pool):
-                new_id = pool[pool_idx]
-                pool_idx += 1
-        mapping[old_id] = new_id
+            for candidate in candidates:
+                if candidate not in preferred_set and candidate not in used:
+                    new_id = candidate
+                    break
+            else:
+                raise ValueError("Exceeded maximum number of unique chain IDs.")
+        mapped.append(new_id)
         used.add(new_id)
-    return mapping
+    return mapped
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1878,7 +1885,7 @@ class Structure(NumpySerializable):
 def biotite_array_from_feat(feat):
     struc, _, _ = Structure.from_feat(feat)
 
-    old_to_new_chainid = map_chain_names_unique(struc.chains, strip_digits=True)
+    mapped_chain_ids = map_chain_names_unique(struc.chains, strip_digits=True)
 
     ref_charge = feat["ref_charge"]
     if torch.is_tensor(ref_charge):
@@ -1901,8 +1908,7 @@ def biotite_array_from_feat(feat):
     out_elements: list[str] = []
     out_charges: list[int] = []
 
-    for chain in struc.chains:
-        chain_id = old_to_new_chainid[chain["name"].item()]
+    for chain, chain_id in zip(struc.chains, mapped_chain_ids):
         res_start = int(chain["res_idx"])
         res_end = res_start + int(chain["res_num"])
         residues = struc.residues[res_start:res_end]

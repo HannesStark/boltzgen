@@ -1456,12 +1456,19 @@ def test_pass2_deep_review_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert (fw.outdir / "test_empty_dict.npz").exists()
 
-    # 13. _atomic_savez_compressed sets non-0600 umask-respecting mode.
+    # 13. _atomic_savez_compressed sets umask-respecting mode (and does not widen if umask unknown).
     dest_npz = tmp_path / "perm_test.npz"
     Analyze._atomic_savez_compressed(dest_npz, x=np.array([1]))
     mode = dest_npz.stat().st_mode & 0o777
-    assert mode == Analyze._default_file_mode()
+    expected_mode = Analyze._default_file_mode()
+    if expected_mode is not None:
+        assert mode == expected_mode
     assert mode & 0o400  # owner readable
+    with monkeypatch.context() as mp:
+        mp.setattr(Analyze, "_default_file_mode", staticmethod(lambda: None))
+        dest_strict = tmp_path / "perm_strict.npz"
+        Analyze._atomic_savez_compressed(dest_strict, x=np.array([1]))
+        assert (dest_strict.stat().st_mode & 0o777) == 0o600
 
     # 14. collate preserves healthy batch neighbors when one record has exception=True.
     healthy = {
@@ -1595,3 +1602,164 @@ def test_pass2_deep_review_regressions(tmp_path: Path, monkeypatch: pytest.Monke
             q_bf16, _, p_bf16, _ = enc(feats_enc)
     assert torch.isfinite(q_bf16).all() and torch.isfinite(p_bf16).all()
     assert torch.allclose(p_bf16.float(), p_fp32.float(), atol=5e-2)
+
+    # 18. Pass-2 verification regressions:
+    #     - Huge DP segment count (1030 binary segments) never overflows float64,
+    #       and huge single-segment range (1..10**9, target 1) backtracks in O(1).
+    np.random.seed(0)
+    huge_bin = _sample_lengths_for_total_len([(0, 1, 1)] * 1030, min_target=515, max_target=1030)
+    assert len(huge_bin) == 1030 and 515 <= sum(huge_bin) <= 1030
+    assert _sample_lengths_for_total_len([(1, 10**9, 1)], min_target=1, max_target=1) == [1]
+
+    #     - Atom-level ConfidenceHeads works for B=2, multiplicity=2 and rejects >max_num_atoms tokens;
+    #       all-designed record with no target produces NaN PAE metrics instead of 0.0 / 100000.
+    out_b2m2 = ch_mix(
+        s=torch.randn(4, 2, 8),
+        z=torch.randn(4, 2, 2, 8),
+        x_pred=torch.zeros(4, 2, 3),
+        d=torch.zeros(4, 2, 2),
+        feats=feats_mix,
+        pred_distogram_logits=torch.zeros(2, 2, 2, 64),
+        multiplicity=2,
+    )
+    assert out_b2m2["complex_iplddt"].shape == (4,)
+    a2t_overflow = torch.zeros(1, 24, 2)
+    a2t_overflow[0, :, 0] = 1.0  # token 0 owns 24 atoms (> 23 max_num_atoms_per_token)
+    feats_overflow = {
+        "asym_id": torch.tensor([[0, 1]]),
+        "mol_type": torch.tensor([[0, 0]]),
+        "token_pad_mask": torch.tensor([[1.0, 1.0]]),
+        "atom_pad_mask": torch.ones(1, 24),
+        "design_mask": torch.tensor([[1, 0]]),
+        "chain_design_mask": torch.tensor([[1, 0]]),
+        "atom_to_token": a2t_overflow,
+        "frames_idx": torch.zeros(1, 2, 3, dtype=torch.long),
+    }
+    with pytest.raises(ValueError, match="exceeding ConfidenceHeads.max_num_atoms_per_token"):
+        ch_mix(
+            s=torch.randn(1, 2, 8),
+            z=torch.randn(1, 2, 2, 8),
+            x_pred=torch.zeros(1, 24, 3),
+            d=torch.zeros(1, 2, 2),
+            feats=feats_overflow,
+            pred_distogram_logits=torch.zeros(1, 2, 2, 64),
+            multiplicity=1,
+        )
+    feats_all_design = {
+        **feats_mix,
+        "design_mask": torch.ones(2, 2, dtype=torch.long),
+        "chain_design_mask": torch.ones(2, 2, dtype=torch.long),
+    }
+    out_no_tgt = ch_mix(
+        s=torch.randn(2, 2, 8),
+        z=torch.randn(2, 2, 2, 8),
+        x_pred=torch.zeros(2, 2, 3),
+        d=torch.zeros(2, 2, 2),
+        feats=feats_all_design,
+        pred_distogram_logits=torch.zeros(2, 2, 2, 64),
+        multiplicity=1,
+    )
+    assert torch.isnan(out_no_tgt["design_to_target_pae"]).all()
+    assert torch.isnan(out_no_tgt["min_design_to_target_pae"]).all()
+
+    #     - map_chain_names_unique preserves distinct IDs for duplicate raw names and >702 chains.
+    from boltzgen.data.data import map_chain_names_unique
+
+    dup_mapped = map_chain_names_unique([{"name": "A"}, {"name": "A"}], strip_digits=True)
+    assert len(set(dup_mapped)) == 2
+    many_mapped = map_chain_names_unique([{"name": f"A{i}"} for i in range(720)], strip_digits=True)
+    assert len(set(many_mapped)) == 720
+
+    #     - Nullable boolean Series ranks cleanly in Filter.sort_df.
+    f_null_bool = Filter(
+        design_dir=str(tmp_path),
+        outdir=str(tmp_path / "out_null_bool"),
+        budget=2,
+        use_affinity=True,
+        filter_biased=False,
+        metrics_override={
+            "flag": 1.0,
+            "affinity_probability_binary1": None,
+            "design_to_target_iptm": None,
+            "design_ptm": None,
+            "neg_min_design_to_target_pae": None,
+            "plip_hbonds_refolded": None,
+            "plip_saltbridge_refolded": None,
+            "delta_sasa_refolded": None,
+        },
+        filter_designfolding=False,
+        refolding_rmsd_threshold=None,
+    )
+    f_null_bool.df = pd.DataFrame(
+        {
+            "id": ["a", "b"],
+            "flag": pd.Series([True, pd.NA], dtype="boolean"),
+            "num_filters_passed": [1, 1],
+            "design_to_target_iptm": [0.5, 0.5],
+        }
+    )
+    f_null_bool.sort_df()
+    assert f_null_bool.df["id"].tolist() == ["a", "b"]
+
+    #     - A3M width mismatch is rejected even when gap-stripped sequence matches an earlier row.
+    with pytest.raises(ValueError, match="width mismatch"):
+        _process_a3m(io.StringIO(">s0\nAC-D\n>s1\nACD\n"))
+
+    #     - Validator n_samples=1 pairs selected precision score with its own weight.
+    bl_w, bt_w, _, _ = v1.compute_best_lddt_metrics(
+        SimpleNamespace(device=torch.device("cpu")),
+        {"coords": torch.zeros(1, 2, 1, 3)},
+        {"intra_protein": torch.tensor([[0.9, 0.5]])},
+        {"intra_protein": torch.tensor([[1.0, 20.0]])},
+        n_samples=1,
+    )
+    assert bl_w["intra_protein:precision"].item() == pytest.approx(0.9)
+    assert bt_w["intra_protein:precision"].item() == pytest.approx(1.0)
+
+    #     - Boltz.on_load_checkpoint resets lr_schedulers alongside optimizer_states on shape mismatch.
+    dummy_boltz2 = object.__new__(Boltz)
+    dummy_boltz2.training_args = SimpleNamespace(
+        max_lr=2e-4, weight_decay=0.05, diffusion_multiplicity=1, recycling_steps=1
+    )
+    dummy_boltz2.ignore_ckpt_shape_mismatch = True
+    dummy_boltz2._remap_legacy_state_dict_keys = lambda sd: sd
+    dummy_boltz2.state_dict = lambda: {"keep": torch.zeros(2)}
+    ckpt_mm = {
+        "optimizer_states": [{"param_groups": [{"lr": 1e-3, "weight_decay": 0.01}]}],
+        "lr_schedulers": [{"last_epoch": 4, "max_lr": 1e-3, "base_lrs": [1e-3], "_last_lr": [5e-4]}],
+        "state_dict": {"keep": torch.ones(2), "extra": torch.ones(3)},
+    }
+    Boltz.on_load_checkpoint(dummy_boltz2, ckpt_mm)
+    assert ckpt_mm["optimizer_states"] == []
+    assert ckpt_mm["lr_schedulers"] == []
+
+    #     - AtomAttentionEncoder accepts BF16 q under CPU BF16 autocast.
+    from boltzgen.model.modules.encoders import AtomAttentionEncoder, get_indexing_matrix, single_to_keys
+    from functools import partial
+
+    aae = AtomAttentionEncoder(
+        atom_s=8,
+        token_s=8,
+        atoms_per_window_queries=4,
+        atoms_per_window_keys=8,
+        atom_encoder_depth=1,
+        atom_encoder_heads=2,
+        structure_prediction=False,
+    ).eval()
+    idx_m = get_indexing_matrix(2, 4, 8, torch.device("cpu"))
+    to_k = partial(single_to_keys, indexing_matrix=idx_m, W=4, H=8)
+    feats_aae = {
+        "ref_pos": torch.zeros(1, 8, 3),
+        "atom_pad_mask": torch.ones(1, 8),
+        "atom_to_token": torch.eye(2).repeat_interleave(4, dim=0).unsqueeze(0),
+    }
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        a_out, q_out, _, _ = aae(
+            feats=feats_aae,
+            q=torch.zeros(1, 8, 8, dtype=torch.bfloat16),
+            c=torch.zeros(1, 8, 8, dtype=torch.bfloat16),
+            atom_enc_bias=torch.zeros(1, 2, 4, 8, 2),
+            to_keys=to_k,
+        )
+    assert a_out.shape == (1, 2, 8) and torch.isfinite(a_out).all()
+    assert q_out.shape == (1, 8, 8)

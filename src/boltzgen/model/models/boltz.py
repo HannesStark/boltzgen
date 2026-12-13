@@ -1925,7 +1925,7 @@ class Boltz(LightningModule):
             if isinstance(saved_training_args, dict)
             else getattr(saved_training_args, "max_lr", None)
         )
-        override_lr = saved_max_lr is not None and saved_max_lr != lr
+        override_lr = saved_max_lr is None or saved_max_lr != lr
 
         if "optimizer_states" in checkpoint:
             for state in checkpoint["optimizer_states"]:
@@ -1982,10 +1982,14 @@ class Boltz(LightningModule):
                     skipped_mismatch_keys.add(k)
                     is_changed = True
 
-            if is_changed and "optimizer_states" in checkpoint:
-                # Keep the key as an empty list so Lightning's restore_optimizers
-                # skips mismatched optimizer states cleanly instead of raising KeyError.
-                checkpoint["optimizer_states"] = []
+            if is_changed:
+                # Keep keys as empty lists so Lightning's restore_optimizers_and_schedulers
+                # skips mismatched optimizer and scheduler states cleanly without desyncing
+                # LR schedules or raising KeyError.
+                if "optimizer_states" in checkpoint:
+                    checkpoint["optimizer_states"] = []
+                if "lr_schedulers" in checkpoint:
+                    checkpoint["lr_schedulers"] = []
 
         self._last_loaded_state_keys = (
             set(checkpoint["state_dict"].keys()) - skipped_mismatch_keys

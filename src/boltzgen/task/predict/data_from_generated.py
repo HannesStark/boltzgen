@@ -349,21 +349,41 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
         Dict[str, Tensor]
 
         """
-        # Get metadata
+        # Get metadata (read only consumed keys so unrelated object-valued entries
+        # never trigger allow_pickle errors, and close the NPZ handle immediately).
         meta_path = (
             self.reference_metadata_dir / metadata_path.name
             if self.reference_metadata_dir
             else metadata_path
         )
+        consumed_keys = (
+            "design_mask",
+            "inverse_fold_design_mask",
+            "ss_type",
+            "binding_type",
+            "aa_constraint_mask",
+            "symmetric_group",
+            "source_context",
+            "native_design_mask",
+        )
         try:
             with np.load(meta_path) as metadata_npz:
-                metadata = {k: metadata_npz[k] for k in metadata_npz.files}
+                metadata = {
+                    k: metadata_npz[k] for k in consumed_keys if k in metadata_npz.files
+                }
             metadata_design_mask = metadata["design_mask"]
             if self.use_new_design_mask:
                 design_mask = metadata["inverse_fold_design_mask"].astype(np.float32)
             else:
                 design_mask = metadata_design_mask
-        except (FileNotFoundError, OSError, KeyError, ValueError, zipfile.BadZipFile) as e:
+        except (
+            FileNotFoundError,
+            OSError,
+            EOFError,
+            KeyError,
+            ValueError,
+            zipfile.BadZipFile,
+        ) as e:
             print(f"Failed to load metadata {meta_path} with error {e}. Skipping.")  # noqa: T201
             raise DataFetchException() from e
 
@@ -484,6 +504,17 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
                 raise ValueError(
                     "Invalid symmetric_group in NPZ: expected one integer per token"
                 )
+
+        if len(tokenized.tokens) != len(design_mask):
+            print(
+                f"WARNING: len(tokenized.tokens) [{len(tokenized.tokens)}] != len(design_mask) "
+                f"[{len(design_mask)}] for {path}"
+            )
+            return {
+                "id": path.stem,
+                "path": path,
+                "exception": True,
+            }
 
         # Propagate design mask to obtain chain_design_mask (True whenever something is covalently bound to any residue that is in a chain that contains a design residue).
         chain_design_mask = design_mask.astype(bool)

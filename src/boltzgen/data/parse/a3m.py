@@ -52,13 +52,8 @@ def _process_a3m(
         seq_line = "".join(seq_chunks)
         seq_chunks.clear()
 
-        # Skip if duplicate sequence
-        str_seq = seq_line.replace("-", "").replace(".", "").upper()
-        if not str_seq or str_seq in visited:
-            return False
-        visited.add(str_seq)
-
-        # Process sequence
+        # Process sequence first so aligned width is validated on every record
+        # before deduplication strips gap characters.
         residue = []
         deletion = []
         count = 0
@@ -84,6 +79,12 @@ def _process_a3m(
                 f"A3M aligned sequence width mismatch at record {seq_idx}: "
                 f"got {len(residue)} aligned columns, expected {expected_len}."
             )
+
+        # Skip if duplicate sequence
+        str_seq = seq_line.replace("-", "").replace(".", "").upper()
+        if not str_seq or str_seq in visited:
+            return False
+        visited.add(str_seq)
 
         res_start = len(residues)
         res_end = res_start + len(residue)

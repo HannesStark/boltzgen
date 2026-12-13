@@ -1338,18 +1338,20 @@ class BinderDesignPipeline:
         print(f"Using diffusion batch size: {diffusion_batch_size}")
         print(f"Number of diffusion batches: {num_batches}")
 
-        # Configure design checkpoint arguments only when design step is enabled
-        # and the user has not explicitly supplied a step-level checkpoint override.
+        # Configure design checkpoint arguments only when design step is enabled.
+        # Skip resolving the default primary checkpoint if overridden via --config,
+        # while still preserving secondary multi-checkpoint schedules when requested.
         checkpoint_args = []
-        if (
-            not args.only_inverse_fold
-            and _step_enabled("design")
-            and not _has_checkpoint_override("design")
-        ):
-            # First checkpoint is specified differently than others.
-            first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
-            checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
-            if len(args.design_checkpoints) > 1:
+        if not args.only_inverse_fold and _step_enabled("design"):
+            if not _has_checkpoint_override("design"):
+                first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
+                checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
+            has_schedule_override = any(
+                arg.split("=", 1)[0].strip().startswith("override.checkpoints")
+                for arg in config_args_by_step.get("design", [])
+                if "=" in arg
+            )
+            if len(args.design_checkpoints) > 1 and not has_schedule_override:
                 fraction_per_checkpoint = 1.0 / len(args.design_checkpoints)
                 checkpoint_args.append(
                     f"override.checkpoints.first_checkpoint_num_samples={fraction_per_checkpoint}"

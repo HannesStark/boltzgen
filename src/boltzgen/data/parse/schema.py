@@ -543,7 +543,17 @@ def _sample_lengths_for_total_len(
             return 0
         if upper < (1 << 62):
             return int(np.random.randint(0, upper))
-        return min(upper - 1, int(np.random.random() * upper))
+        # Exact arbitrary-precision integer rejection sampling via 30-bit chunks.
+        bits = (upper - 1).bit_length()
+        n_chunks = (bits + 29) // 30
+        top_bits = bits - (n_chunks - 1) * 30
+        top_mask = (1 << top_bits) - 1
+        while True:
+            val = int(np.random.randint(0, 1 << 30)) & top_mask
+            for _ in range(n_chunks - 1):
+                val = (val << 30) | int(np.random.randint(0, 1 << 30))
+            if val < upper:
+                return val
 
     total_count = sum(c for _, c in valid_totals)
     pick = _draw_index(total_count)
@@ -557,9 +567,13 @@ def _sample_lengths_for_total_len(
     chosen: list[int] = []
     for i, (start, end, mult) in enumerate(segments):
         next_ways = ways[i + 1]
+        min_next = min(next_ways)
+        max_next = max(next_ways)
+        x_lo = max(start, math.ceil((rem - max_next) / mult))
+        x_hi = min(end, math.floor((rem - min_next) / mult))
         options = [
             (x, next_ways[rem - x * mult])
-            for x in range(start, end + 1)
+            for x in range(x_lo, x_hi + 1)
             if (rem - x * mult) in next_ways
         ]
         opt_total = sum(c for _, c in options)
@@ -634,10 +648,14 @@ def parse_polymer(
                 sampleidx_to_specidx.extend(range(count, count + num))
             elif len(token) == 2:
                 start, end = token
-                if sampled_lengths is not None:
-                    num = int(next(sampled_lengths))
-                else:
-                    num = int(np.random.randint(start, end + 1))
+                planned = (
+                    None if sampled_lengths is None else next(sampled_lengths, None)
+                )
+                num = (
+                    int(planned)
+                    if planned is not None
+                    else int(np.random.randint(start, end + 1))
+                )
                 if recorded_segments is not None:
                     recorded_segments.append((start, end, length_mult, num))
                 mapping = list(range(count, count + start))
@@ -1537,6 +1555,9 @@ class YamlDesignParser:
 
         # Convert parsed chains to tables
         max_total_len_attempts = 10000
+        has_file_entity = any(
+            next(iter(item.keys())).lower() == "file" for item in items_list
+        )
         attempts = 0
         planned_lengths = None
         while True:
@@ -1929,24 +1950,44 @@ class YamlDesignParser:
                 len(res_bind_type) >= min_len and len(res_bind_type) <= max_len
             ):
                 break
-            if recorded_segments is not None:
-                # Sample exact conditionally-feasible lengths via DP so tight
-                # constraints (e.g. many variable segments with low probability)
-                # succeed directly and impossible constraints fail immediately.
-                variable_sum = sum(mult * x for _, _, mult, x in recorded_segments)
-                fixed_len = len(res_bind_type) - variable_sum
-                chosen_lengths = _sample_lengths_for_total_len(
-                    [(start, end, mult) for start, end, mult, _ in recorded_segments],
-                    min_target=min_len - fixed_len,
-                    max_target=max_len - fixed_len,
-                )
-                planned_lengths = iter(chosen_lengths)
-                continue
             if attempts >= max_total_len_attempts:
                 raise ValueError(
                     f"Failed to satisfy total_len constraint [{min_len}, {max_len}] "
                     f"after {max_total_len_attempts} attempts."
                 )
+            if planned_lengths is not None:
+                # A file entity's random insertion or path draw shifted the total
+                # away from the planned target; clear the plan and resample cleanly.
+                planned_lengths = None
+                continue
+            if recorded_segments is not None:
+                # Sample exact conditionally-feasible polymer lengths via DP so tight
+                # constraints succeed directly. Only fail immediately when no file
+                # entity can contribute unmodeled length variability (e.g. insertions).
+                variable_sum = sum(mult * x for _, _, mult, x in recorded_segments)
+                fixed_len = len(res_bind_type) - variable_sum
+                if recorded_segments or not has_file_entity:
+                    try:
+                        chosen_lengths = _sample_lengths_for_total_len(
+                            [(start, end, mult) for start, end, mult, _ in recorded_segments],
+                            min_target=min_len - fixed_len,
+                            max_target=max_len - fixed_len,
+                        )
+                    except ValueError:
+                        if not has_file_entity:
+                            raise
+                        planned_lengths = None
+                    else:
+                        planned_lengths = iter(chosen_lengths)
+                continue
+
+        atom_idx_map_upper: dict[tuple[str, int, str], Optional[tuple[int, int, int]]] = {}
+        for (c_name, r_idx, a_name), ep in atom_idx_map.items():
+            upper_key = (c_name, r_idx, str(a_name).upper())
+            if upper_key in atom_idx_map_upper:
+                atom_idx_map_upper[upper_key] = None  # ambiguous across case variants
+            else:
+                atom_idx_map_upper[upper_key] = ep
 
         def resolve_atom(selection) -> tuple[int, int, int]:
             """Resolve one input selection to global chain, residue and atom indices."""
@@ -1968,7 +2009,7 @@ class YamlDesignParser:
                     residue_index = int(matches[0])
                 endpoint = atom_idx_map.get((chain_name, residue_index, atom_name))
                 if endpoint is None:
-                    endpoint = atom_idx_map.get(
+                    endpoint = atom_idx_map_upper.get(
                         (chain_name, residue_index, str(atom_name).upper())
                     )
                 if endpoint is None:

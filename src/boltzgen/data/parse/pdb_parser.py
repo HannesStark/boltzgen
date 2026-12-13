@@ -124,11 +124,14 @@ def patch_chain_names(structure: ParsedStructure) -> ParsedStructure:
     """
     # Patch chain names
     chains_new = []
-    chain_mapping = map_chain_names_unique(
+    mapped_chain_ids = map_chain_names_unique(
         structure.data.chains, strip_digits=False, first_char_only=True
     )
-    for chain in structure.data.chains:
-        chain_name = chain_mapping[chain["name"]]
+    chain_mapping = {
+        chain["name"]: new_name
+        for chain, new_name in zip(structure.data.chains, mapped_chain_ids)
+    }
+    for chain, chain_name in zip(structure.data.chains, mapped_chain_ids):
         chains_new.append(
             (
                 chain_name,

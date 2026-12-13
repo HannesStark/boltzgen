@@ -746,24 +746,40 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
                     group_perms.append(assign)
         group_assignments.append(group_perms)
 
-    if group_assignments:
-        combinations = [
-            tuple(item for group_tuple in combo for item in group_tuple)
-            for combo in itertools.islice(
-                itertools.product(*group_assignments), max_n_symmetries * 10
+    if group_assignments and max_n_symmetries > 0:
+        total_combos = math.prod(len(g) for g in group_assignments)
+        if total_combos <= max_n_symmetries * 10:
+            combinations = [
+                tuple(item for group_tuple in combo for item in group_tuple)
+                for combo in itertools.product(*group_assignments)
+            ]
+            if len(combinations) > max_n_symmetries:
+                if max_n_symmetries == 1:
+                    combinations = combinations[:1]
+                else:
+                    combinations = [combinations[0]] + random.sample(
+                        combinations[1:], max_n_symmetries - 1
+                    )
+        else:
+            # Sample uniformly across the full Cartesian product so earlier groups
+            # are not starved by a lexicographic prefix, while pinning identity at [0].
+            identity_combo = tuple(
+                item for g in group_assignments for item in g[0]
             )
-        ]
+            combinations = [identity_combo]
+            seen_combos = {identity_combo}
+            attempts = 0
+            max_attempts = max_n_symmetries * 10
+            while len(combinations) < max_n_symmetries and attempts < max_attempts:
+                attempts += 1
+                combo = tuple(
+                    item for g in group_assignments for item in random.choice(g)
+                )
+                if combo not in seen_combos:
+                    seen_combos.add(combo)
+                    combinations.append(combo)
     else:
         combinations = []
-
-    if len(combinations) > max_n_symmetries:
-        if max_n_symmetries <= 1:
-            combinations = combinations[:max_n_symmetries]
-        else:
-            # Always keep combinations[0] (the identity assignment).
-            combinations = [combinations[0]] + random.sample(
-                combinations[1:], max_n_symmetries - 1
-            )
 
     if len(combinations) == 0:
         combinations.append([])
