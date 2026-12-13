@@ -39,7 +39,8 @@ class NumpySerializable:
             The loaded object.
 
         """
-        return cls(**np.load(path))
+        with np.load(path) as data:
+            return cls(**{k: data[k] for k in data.files})
 
     def dump(self, path: Path) -> None:
         """Dump the object to an NPZ file.
@@ -224,9 +225,74 @@ def convert_atom_name(name: str) -> Tuple[int, int, int, int]:
     return tuple(name)
 
 
+_FAKE_OR_MASK_ATOM_RE = re.compile(
+    rf"(?:{re.escape(const.fake_element.upper())}|{re.escape(const.mask_element.upper())})\d+"
+)
+_SMILES_LIG_RES_RE = re.compile(r"LIG\d+")
+
+
+def is_fake_or_mask_atom_name(atom_name: str, mol_type: int) -> bool:
+    """Return True for synthetic fake/mask atoms on polymer residues."""
+    return (
+        mol_type != const.chain_type_ids["NONPOLYMER"]
+        and _FAKE_OR_MASK_ATOM_RE.fullmatch(atom_name.upper()) is not None
+    )
+
+
+def _iter_chain_id_candidates():
+    """Yield unique chain IDs: Z..A, 9..0, AA..ZZ, AAA..ZZZ."""
+    yield from reversed(string.ascii_uppercase)
+    yield from reversed(string.digits)
+    for a in string.ascii_uppercase:
+        for b in string.ascii_uppercase:
+            yield a + b
+    for a in string.ascii_uppercase:
+        for b in string.ascii_uppercase:
+            for c in string.ascii_uppercase:
+                yield a + b + c
+
+
+def map_chain_names_unique(
+    chains, *, strip_digits: bool = True, first_char_only: bool = False
+) -> list[str]:
+    """Map chains positionally to unique output chain IDs (supporting duplicate raw names and >702 chains)."""
+
+    def _base_name(raw: str) -> str:
+        if first_char_only:
+            return raw[0] if raw else ""
+        return re.sub(r"\d+", "", raw) if strip_digits else raw
+
+    raw_ids = [
+        c["name"].item() if hasattr(c["name"], "item") else str(c["name"])
+        for c in chains
+    ]
+    preferred = [_base_name(raw) for raw in raw_ids]
+    preferred_set = set(preferred)
+    used: set[str] = set()
+    mapped: list[str] = []
+    candidates = _iter_chain_id_candidates()
+    for base in preferred:
+        new_id = base
+        if not new_id or new_id in used:
+            for candidate in candidates:
+                if candidate not in preferred_set and candidate not in used:
+                    new_id = candidate
+                    break
+            else:
+                raise ValueError("Exceeded maximum number of unique chain IDs.")
+        mapped.append(new_id)
+        used.add(new_id)
+    return mapped
+
+
 @functools.lru_cache(maxsize=4096)
 def elem_from_name(atom_name, res_name):
-    atom_key = re.sub(r"\d", "", atom_name)
+    atom_key = re.sub(r"\d", "", atom_name).upper()
+    if (
+        _SMILES_LIG_RES_RE.fullmatch(str(res_name)) is not None
+        and atom_key in const.element_to_atomic_num
+    ):
+        return atom_key
     if atom_key in const.ambiguous_atoms:
         if isinstance(const.ambiguous_atoms[atom_key], str):
             element = const.ambiguous_atoms[atom_key]
@@ -423,27 +489,26 @@ class Structure(NumpySerializable):
             The loaded structure.
 
         """
-        structure = np.load(path)
+        with np.load(path) as structure:
+            # Temporary for adding a cyclic period that is not yet in the preprocessed data
+            if "cyclic_period" not in structure["chains"].dtype.names:
+                chains = np.empty(structure["chains"].shape, dtype=Chain)
+                for name in structure["chains"].dtype.names:
+                    chains[name] = structure["chains"][name]
+                chains["cyclic_period"] = -1
+            else:
+                chains = structure["chains"]
 
-        # Temporary for adding a  cyclic period that is not yet in the preprocessed data
-        if "cyclic_period" not in structure["chains"].dtype.names:
-            chains = np.empty(structure["chains"].shape, dtype=Chain)
-            for name in structure["chains"].dtype.names:
-                chains[name] = structure["chains"][name]
-            chains["cyclic_period"] = -1
-        else:
-            chains = structure["chains"]
-
-        return cls(
-            atoms=structure["atoms"],
-            bonds=structure["bonds"],
-            residues=structure["residues"],
-            chains=chains,
-            interfaces=structure["interfaces"],
-            mask=structure["mask"],
-            coords=structure["coords"],
-            ensemble=structure["ensemble"],
-        )
+            return cls(
+                atoms=structure["atoms"],
+                bonds=structure["bonds"],
+                residues=structure["residues"],
+                chains=chains,
+                interfaces=structure["interfaces"],
+                mask=structure["mask"],
+                coords=structure["coords"],
+                ensemble=structure["ensemble"],
+            )
 
     @classmethod
     def concatenate(
@@ -463,6 +528,7 @@ class Structure(NumpySerializable):
 
         # get size protein
         num_atoms1 = str_1.atoms.shape[0]
+        num_atoms2 = str_2.atoms.shape[0]
         num_res1 = str_1.residues.shape[0]
         num_chains1 = str_1.chains.shape[0]
 
@@ -482,51 +548,43 @@ class Structure(NumpySerializable):
         chains_2 = str_2.chains.copy()
         chains_2["atom_idx"] = chains_2["atom_idx"] + num_atoms1
 
-        str_1_seqres = []
-        existing_chains_str_2 = []
+        def _chain_seq_key(struct: "Structure", chain) -> tuple:
+            mol_type = int(chain["mol_type"])
+            res_slice = struct.residues["name"][
+                chain["res_idx"] : chain["res_idx"] + chain["res_num"]
+            ]
+            return (mol_type, tuple(res_slice.tolist()))
+
+        str_1_key_to_entity: dict[tuple, int] = {}
+        entity_next_sym: dict[int, int] = {}
         for chain_1 in chains_1:
-            if (
-                chain_1["mol_type"] == const.chain_type_ids["PROTEIN"]
-                or chain_1["mol_type"] == const.chain_type_ids["RNA"]
-                or chain_1["mol_type"] == const.chain_type_ids["DNA"]
-            ):
-                chain_1_seqres = "".join(
-                    str_1.residues["name"][
-                        chain_1["res_idx"] : chain_1["res_idx"] + chain_1["res_num"]
-                    ]
-                )
-            if chain_1["mol_type"] == const.chain_type_ids["NONPOLYMER"]:
-                chain_1_seqres = str_1.residues["name"][chain_1["res_idx"]]
-            str_1_seqres.append(chain_1_seqres)
+            key = _chain_seq_key(str_1, chain_1)
+            ent = int(chain_1["entity_id"])
+            str_1_key_to_entity.setdefault(key, ent)
+            entity_next_sym[ent] = max(
+                entity_next_sym.get(ent, 0), int(chain_1["sym_id"]) + 1
+            )
+
+        next_new_entity_id = (
+            int(chains_1["entity_id"].max()) + 1 if len(chains_1) > 0 else 0
+        )
+        old_ent2_to_new: dict[int, int] = {}
         for chain_idx, chain_2 in enumerate(chains_2):
-            if (
-                chain_2["mol_type"] == const.chain_type_ids["PROTEIN"]
-                or chain_2["mol_type"] == const.chain_type_ids["RNA"]
-                or chain_2["mol_type"] == const.chain_type_ids["DNA"]
-            ):
-                chain_2_seqres = "".join(
-                    str_2.residues["name"][
-                        chain_2["res_idx"] : chain_2["res_idx"] + chain_2["res_num"]
-                    ]
-                )
-            if chain_2["mol_type"] == const.chain_type_ids["NONPOLYMER"]:
-                chain_2_seqres = str_2.residues["name"][chain_2["res_idx"]]
-            if chain_2_seqres in str_1_seqres:
-                indices = [i for i, x in enumerate(str_1_seqres) if x == chain_2_seqres]
-                chains_2["entity_id"][chain_idx] = chains_1[indices[0]]["entity_id"]
-                chains_2["sym_id"][chain_idx] += max(chains_1[indices]["sym_id"]) + 1
-                existing_chains_str_2.append(chain_idx)
-        for chain_idx in range(len(chains_2)):
-            if chain_idx not in existing_chains_str_2:
-                # Count how many existing chains have indices smaller than current chain_idx
-                smaller_existing_count = sum(
-                    1 for i in existing_chains_str_2 if i < chain_idx
-                )
-                chains_2["entity_id"][chain_idx] = (
-                    chains_2["entity_id"][chain_idx]
-                    + len(np.unique(chains_1["entity_id"]))
-                    - smaller_existing_count
-                )
+            key = _chain_seq_key(str_2, chain_2)
+            if key in str_1_key_to_entity:
+                new_ent = str_1_key_to_entity[key]
+                chains_2["entity_id"][chain_idx] = new_ent
+                chains_2["sym_id"][chain_idx] = entity_next_sym.get(new_ent, 0)
+                entity_next_sym[new_ent] = int(chains_2["sym_id"][chain_idx]) + 1
+            else:
+                old_ent = int(chain_2["entity_id"])
+                if old_ent not in old_ent2_to_new:
+                    old_ent2_to_new[old_ent] = next_new_entity_id
+                    next_new_entity_id += 1
+                new_ent = old_ent2_to_new[old_ent]
+                chains_2["entity_id"][chain_idx] = new_ent
+                chains_2["sym_id"][chain_idx] = entity_next_sym.get(new_ent, 0)
+                entity_next_sym[new_ent] = int(chains_2["sym_id"][chain_idx]) + 1
         chains_2["res_idx"] = (
             chains_2["res_idx"]
             + chains_1["res_idx"][-1]
@@ -538,22 +596,27 @@ class Structure(NumpySerializable):
         )
         chains = np.concatenate([chains_1, chains_2])
 
-        # Find names for new chains
+        # Find names for new chains (single uppercase letters, then 2-letter tags past 26 chains)
         names1 = chains_1["name"]
         names2 = chains_2["name"]
-        all_letters = list(string.ascii_uppercase)
-        used_letters = set(names1) | set(names2)
+        all_letters = list(string.ascii_uppercase) + [
+            a + b for a in string.ascii_uppercase for b in string.ascii_uppercase
+        ]
+        used_letters = set(names1.tolist()) | set(names2.tolist())
         replacement_iter = (ch for ch in all_letters if ch not in used_letters)
         replacements = {}
         new_names2 = []
+        names1_set = set(names1.tolist())
         for ch in names2:
-            if ch in names1:
+            ch_str = ch.item()
+            if ch_str in names1_set:
                 new_ch = next(replacement_iter)
-                replacements[ch.item()] = new_ch
+                used_letters.add(new_ch)
+                replacements[ch_str] = new_ch
                 new_names2.append(new_ch)
             else:
-                new_names2.append(ch)
-        new_names2 = np.array(new_names2)
+                new_names2.append(ch_str)
+        new_names2 = np.array(new_names2, dtype=chains["name"].dtype)
         chains["name"] = np.concatenate([names1, new_names2])
 
         # Build new bonds
@@ -578,13 +641,43 @@ class Structure(NumpySerializable):
         # Build new mask
         mask = np.concatenate([str_1.mask.copy(), str_2.mask.copy()])
 
-        # Build new ensemble
-        # A retained empty leading chain contributes no coordinate models.
-        ensemble = (str_2.ensemble if num_atoms1 == 0 else str_1.ensemble).copy()
-        ensemble["atom_num"] = atoms.shape[0]
-
-        # Build new coords
-        coords = np.concatenate([str_1.coords.copy(), str_2.coords.copy()])
+        # Build new ensemble and coords, preserving per-model blocks when both
+        # structures have matching multi-model ensembles.
+        if num_atoms1 == 0:
+            ensemble = str_2.ensemble.copy()
+            ensemble["atom_num"] = atoms.shape[0]
+            coords = str_2.coords.copy()
+        elif num_atoms2 == 0:
+            ensemble = str_1.ensemble.copy()
+            ensemble["atom_num"] = atoms.shape[0]
+            coords = str_1.coords.copy()
+        elif len(str_1.ensemble) > 1 and len(str_1.ensemble) == len(str_2.ensemble):
+            total_atoms = atoms.shape[0]
+            coord_blocks = []
+            ensemble_rows = []
+            for m, (e1, e2) in enumerate(zip(str_1.ensemble, str_2.ensemble)):
+                c1 = str_1.coords[
+                    int(e1["atom_coord_idx"]) : int(e1["atom_coord_idx"]) + int(e1["atom_num"])
+                ]
+                c2 = str_2.coords[
+                    int(e2["atom_coord_idx"]) : int(e2["atom_coord_idx"]) + int(e2["atom_num"])
+                ]
+                coord_blocks.append(c1)
+                coord_blocks.append(c2)
+                ensemble_rows.append((m * total_atoms, total_atoms))
+            coords = np.concatenate(coord_blocks)
+            ensemble = np.array(ensemble_rows, dtype=Ensemble)
+        else:
+            ensemble = np.array([(0, atoms.shape[0])], dtype=Ensemble)
+            e1 = str_1.ensemble[0]
+            e2 = str_2.ensemble[0]
+            c1 = str_1.coords[
+                int(e1["atom_coord_idx"]) : int(e1["atom_coord_idx"]) + int(e1["atom_num"])
+            ]
+            c2 = str_2.coords[
+                int(e2["atom_coord_idx"]) : int(e2["atom_coord_idx"]) + int(e2["atom_num"])
+            ]
+            coords = np.concatenate([c1.copy(), c2.copy()])
 
         # Interfaces
         interfaces_1 = str_1.interfaces.copy()
@@ -956,29 +1049,42 @@ class Structure(NumpySerializable):
 
         """
 
-        # Take subsets
-        atom_indices = np.arange(len(structure.atoms))[atom_indices]
+        # Take subsets in ascending canonical atom order so each residue's and
+        # chain's selected atoms remain contiguous in the resulting table.
+        atom_indices = np.unique(np.arange(len(structure.atoms))[atom_indices])
         atoms = structure.atoms[atom_indices].copy()
 
-        res_indices = np.arange(len(structure.residues))[
-            np.isin(structure.residues["atom_idx"], atom_indices)
-        ]
+        # Include any residue that retains at least one selected atom (not just atom 0).
+        atom_idx_set = set(atom_indices.tolist())
+        res_indices = np.array(
+            [
+                i
+                for i, res in enumerate(structure.residues)
+                if any(
+                    a in atom_idx_set
+                    for a in range(
+                        int(res["atom_idx"]), int(res["atom_idx"]) + int(res["atom_num"])
+                    )
+                )
+            ],
+            dtype=int,
+        )
         residues = structure.residues[res_indices].copy()
 
+        res_idx_set = set(res_indices.tolist())
         chain_indices = np.array(
             [
                 i
                 for i, chain in enumerate(structure.chains)
-                if np.any(
-                    np.isin(
-                        np.arange(
-                            chain["atom_idx"], chain["atom_idx"] + chain["atom_num"]
-                        ),
-                        residues["atom_idx"],
+                if any(
+                    r in res_idx_set
+                    for r in range(
+                        int(chain["res_idx"]), int(chain["res_idx"]) + int(chain["res_num"])
                     )
                 )
-            ]
-        ).astype(int)
+            ],
+            dtype=int,
+        )
         assert len(chain_indices) > 0
         chains = structure.chains[chain_indices].copy()
 
@@ -996,7 +1102,8 @@ class Structure(NumpySerializable):
 
         coords = structure.coords[atom_indices].copy()
 
-        ensemble = structure.ensemble.copy()
+        # coords contains model 0 only, so keep a single matching ensemble entry.
+        ensemble = np.array([(0, len(atoms))], dtype=Ensemble)
 
         # Reindex atom_idx
         old_to_new = {old.item(): new for new, old in enumerate(atom_indices)}
@@ -1013,7 +1120,9 @@ class Structure(NumpySerializable):
                 original_atom_range, atom_indices
             )
             residues[i]["atom_num"] = len(selected_atoms_in_residue)
-            residues[i]["atom_idx"] = old_to_new[residues[i]["atom_idx"].item()]
+            residues[i]["atom_idx"] = old_to_new[
+                int(selected_atoms_in_residue.min())
+            ]
             residues[i]["atom_center"] = old_to_new.get(
                 residues[i]["atom_center"].item(), -1
             )
@@ -1021,20 +1130,14 @@ class Structure(NumpySerializable):
                 residues[i]["atom_disto"].item(), -1
             )
 
-        ensemble["atom_num"] = len(atoms)
-
         for i in range(len(bonds)):
             atom_idx1 = bonds[i]["atom_1"].item()
             atom_idx2 = bonds[i]["atom_2"].item()
-            if atom_idx1 in atom_indices and atom_idx2 in atom_indices:
+            if atom_idx1 in old_to_new and atom_idx2 in old_to_new:
                 bonds[i]["atom_1"] = old_to_new[atom_idx1]
                 bonds[i]["atom_2"] = old_to_new[atom_idx2]
                 bonds[i]["res_1"] = old_to_new_res[bonds[i]["res_1"].item()]
                 bonds[i]["res_2"] = old_to_new_res[bonds[i]["res_2"].item()]
-
-        for i in range(len(ensemble)):
-            ensemble[i]["atom_coord_idx"] = len(atoms) * i
-            ensemble[i]["atom_num"] = len(atoms)
 
         # Reindex residue table idx (note: this is not the res_idx in the residues)
         for i, chain in enumerate(chains):
@@ -1148,6 +1251,17 @@ class Structure(NumpySerializable):
         for i, res in enumerate(structure.residues):
             # Just copy residue and corresponding atoms if not a standard protein residue or UNK
             if res["name"] not in list(const.res_to_center_atom.keys())[:21]:
+                atom_shift = atom_idx - int(res["atom_idx"])
+                new_center = (
+                    int(res["atom_center"]) + atom_shift
+                    if int(res["atom_center"]) >= 0
+                    else -1
+                )
+                new_disto = (
+                    int(res["atom_disto"]) + atom_shift
+                    if int(res["atom_disto"]) >= 0
+                    else -1
+                )
                 residues_new.append(
                     (
                         res["name"],
@@ -1155,8 +1269,8 @@ class Structure(NumpySerializable):
                         res["res_idx"],
                         atom_idx,
                         res["atom_num"],
-                        res["atom_center"],
-                        res["atom_disto"],
+                        new_center,
+                        new_disto,
                         res["is_standard"],
                         res["is_present"],
                     )
@@ -1240,12 +1354,16 @@ class Structure(NumpySerializable):
         bonds_new = np.array(bonds_new, dtype=Bond)
         # Set coords for side chains present (this handles the case when side chains are already
         # in the structure but have is_present==False)
-        for res in structure.residues[residue_mask]:
+        standard_protein_names = set(list(const.res_to_center_atom.keys())[:21])
+        for res in residues_new[residue_mask]:
+            if res["name"] not in standard_protein_names:
+                continue
             side_chain_idx = slice(
-                res["atom_idx"] + 4, res["atom_idx"] + res["atom_num"]
+                int(res["atom_idx"]) + 4, int(res["atom_idx"]) + int(res["atom_num"])
             )
             atoms_new[side_chain_idx]["is_present"] = True
 
+        ensemble_new = np.array([(0, len(atoms_new))], dtype=Ensemble)
         return self(
             atoms=atoms_new,
             bonds=bonds_new,
@@ -1254,7 +1372,7 @@ class Structure(NumpySerializable):
             interfaces=structure.interfaces,
             mask=structure.mask,
             coords=coords_new,
-            ensemble=structure.ensemble,
+            ensemble=ensemble_new,
         )
 
     @classmethod
@@ -1443,6 +1561,8 @@ class Structure(NumpySerializable):
         coords_np = coords.detach().cpu().numpy()
         atom_name_chars_list = ref_atom_name_chars.detach().cpu().tolist()
         token_to_res_old_np = token_to_res_old.detach().cpu().numpy()
+        if len(new_to_old_atomidx) == len(atom_pad):
+            new_to_old_atomidx = new_to_old_atomidx[atom_pad]
         new_to_old_atomidx_np = new_to_old_atomidx.detach().cpu().numpy()
 
         # Group tokens by (asym_id, residue_index) in first-seen order: O(R)
@@ -1484,12 +1604,19 @@ class Structure(NumpySerializable):
             first_mol_type = int(mol_type_np[first_tok])
             first_res_type = int(res_type_np[first_tok])
 
-            if const.chain_types[first_mol_type] == "NONPOLYMER":
+            if (
+                const.chain_types[first_mol_type] == "NONPOLYMER"
+                or not bool(is_standard_np[first_tok])
+            ):
                 center_idx = disto_idx = 0
             else:
                 token_name = const.tokens[first_res_type]
                 center_idx = const.res_to_center_atom_id[token_name]
                 disto_idx = const.res_to_disto_atom_id[token_name]
+                if center_idx >= atom_num:
+                    center_idx = 0
+                if disto_idx >= atom_num:
+                    disto_idx = 0
 
             res_is_present = any(bool(tok_has_resolved[t]) for t in token_selector)
             res_data.append(
@@ -1758,23 +1885,7 @@ class Structure(NumpySerializable):
 def biotite_array_from_feat(feat):
     struc, _, _ = Structure.from_feat(feat)
 
-    chain_names = [re.sub(r"\d+", "", c["name"]) for c in struc.chains]
-    chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
-        reversed(string.digits)
-    )
-    used_names = []
-    old_to_new_chainid = {}
-    for chain in struc.chains:
-        old_chainid = chain["name"].item()
-        new_chainid = re.sub(r"\d+", "", old_chainid)
-        if new_chainid in used_names:
-            # Find next unused chain ID from the pool
-            for candidate in chain_id_pool:
-                if candidate not in chain_names and candidate not in used_names:
-                    new_chainid = candidate
-                    break
-        old_to_new_chainid[old_chainid] = new_chainid
-        used_names.append(new_chainid)
+    mapped_chain_ids = map_chain_names_unique(struc.chains, strip_digits=True)
 
     ref_charge = feat["ref_charge"]
     if torch.is_tensor(ref_charge):
@@ -1782,8 +1893,6 @@ def biotite_array_from_feat(feat):
     else:
         ref_charge_np = np.asarray(ref_charge)
 
-    fake_upper = const.fake_element.upper()
-    mask_upper = const.mask_element.upper()
     formal_charges = const.formal_charges
 
     all_atoms = struc.atoms
@@ -1799,8 +1908,7 @@ def biotite_array_from_feat(feat):
     out_elements: list[str] = []
     out_charges: list[int] = []
 
-    for chain in struc.chains:
-        chain_id = old_to_new_chainid[chain["name"].item()]
+    for chain, chain_id in zip(struc.chains, mapped_chain_ids):
         res_start = int(chain["res_idx"])
         res_end = res_start + int(chain["res_num"])
         residues = struc.residues[res_start:res_end]
@@ -1824,8 +1932,8 @@ def biotite_array_from_feat(feat):
                 atom_name = all_atom_names[atom_idx]
                 element = elem_from_name(atom_name, res_name)
 
-                # Skip fake atoms
-                if fake_upper in atom_name or mask_upper in atom_name:
+                # Skip fake/mask atoms on polymer residues without colliding with real ligand atoms.
+                if is_fake_or_mask_atom_name(atom_name, int(chain["mol_type"])):
                     assert (
                         element == const.fake_element or element == const.mask_element
                     ), "Atom name not consistent with element for possible fake atom."
@@ -1858,32 +1966,38 @@ def biotite_array_from_feat(feat):
         atom_array.set_annotation("charge", np.empty(0, dtype=np.int64))
     atom_array.bonds = biotite.structure.connect_via_residue_names(atom_array)
 
-    # add design mask
-    design_mask = feat["design_mask"].bool()
-    design_resolved_mask = design_mask & feat["token_resolved_mask"].bool()
+    # add design mask (indexed by keep_indices on CPU so fake/mask atoms and CUDA tensors work)
+    atom_pad_mask = feat["atom_pad_mask"].detach().cpu().bool()
+    atom_to_token_cpu = feat["atom_to_token"].detach().cpu().float()
+    keep_idx_t = torch.tensor(keep_indices, dtype=torch.long)
+
+    design_mask = feat["design_mask"].detach().cpu().bool()
+    design_resolved_mask = design_mask & feat["token_resolved_mask"].detach().cpu().bool()
     atom_design_resolved_mask = (
-        (feat["atom_to_token"].float() @ design_resolved_mask.unsqueeze(-1).float())
+        (atom_to_token_cpu @ design_resolved_mask.unsqueeze(-1).float())
         .bool()
-        .squeeze()
+        .squeeze(-1)
     )
-    atom_pad_mask = feat["atom_pad_mask"].bool()
-    atom_resolved_mask = feat["atom_resolved_mask"].bool()
     atom_array.add_annotation("is_design", bool)
-    atom_array.is_design = atom_design_resolved_mask[
-        atom_pad_mask & atom_resolved_mask
-    ].bool()
+    atom_array.is_design = (
+        atom_design_resolved_mask[atom_pad_mask][keep_idx_t].numpy()
+        if n_atoms > 0
+        else np.empty(0, dtype=bool)
+    )
 
     # add chain design mask
-    chain_design_mask = feat["chain_design_mask"].bool()
+    chain_design_mask = feat["chain_design_mask"].detach().cpu().bool()
     atom_chain_design_mask = (
-        (feat["atom_to_token"].float() @ chain_design_mask.unsqueeze(-1).float())
+        (atom_to_token_cpu @ chain_design_mask.unsqueeze(-1).float())
         .bool()
-        .squeeze()
+        .squeeze(-1)
     )
     atom_array.add_annotation("is_chain_design", bool)
-    atom_array.is_chain_design = atom_chain_design_mask[
-        atom_pad_mask & atom_resolved_mask
-    ].bool()
+    atom_array.is_chain_design = (
+        atom_chain_design_mask[atom_pad_mask][keep_idx_t].numpy()
+        if n_atoms > 0
+        else np.empty(0, dtype=bool)
+    )
 
     return atom_array
 
@@ -1898,12 +2012,12 @@ MSAResidue = [
 ]
 
 MSADeletion = [
-    ("res_idx", np.dtype("i2")),
-    ("deletion", np.dtype("i2")),
+    ("res_idx", np.dtype("i4")),
+    ("deletion", np.dtype("i4")),
 ]
 
 MSASequence = [
-    ("seq_idx", np.dtype("i2")),
+    ("seq_idx", np.dtype("i4")),
     ("taxonomy", np.dtype("i4")),
     ("res_start", np.dtype("i4")),
     ("res_end", np.dtype("i4")),

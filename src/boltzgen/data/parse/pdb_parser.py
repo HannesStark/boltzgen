@@ -13,6 +13,7 @@ from boltzgen.data.parse.mmcif import (
 from boltzgen.data.data import (
     Chain,
     Structure,
+    map_chain_names_unique,
 )
 
 
@@ -123,21 +124,14 @@ def patch_chain_names(structure: ParsedStructure) -> ParsedStructure:
     """
     # Patch chain names
     chains_new = []
-    chain_mapping = {}
-    chain_names = [chain["name"][0] for chain in structure.data.chains]
-    chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
-        reversed(string.digits)
+    mapped_chain_ids = map_chain_names_unique(
+        structure.data.chains, strip_digits=False, first_char_only=True
     )
-    used_names = []
-    for chain in structure.data.chains:
-        chain_name = chain["name"][0]
-        if chain_name in used_names:
-            for candidate in chain_id_pool:
-                if candidate not in chain_names and candidate not in used_names:
-                    chain_name = candidate
-                    break
-        used_names.append(chain_name)
-        chain_mapping[chain["name"]] = chain_name
+    chain_mapping = {
+        chain["name"]: new_name
+        for chain, new_name in zip(structure.data.chains, mapped_chain_ids)
+    }
+    for chain, chain_name in zip(structure.data.chains, mapped_chain_ids):
         chains_new.append(
             (
                 chain_name,

@@ -32,7 +32,12 @@ from boltzgen.data.parse.table import read_metrics_table  # noqa: E402
 from tqdm import tqdm
 
 from boltzgen.data import const
-from boltzgen.data.data import Structure, biotite_array_from_feat, elem_from_name
+from boltzgen.data.data import (
+    Structure,
+    biotite_array_from_feat,
+    elem_from_name,
+    is_fake_or_mask_atom_name,
+)
 from boltzgen.data.write.mmcif import to_mmcif
 from boltzgen.model.loss.validation import factored_lddt_loss, compute_subset_rmsd
 
@@ -623,8 +628,6 @@ def structure_to_biotite_atoms(structure: Structure, atom_mask=None):
     else:
         mask_np = None
 
-    fake_upper = const.fake_element.upper()
-    mask_upper = const.mask_element.upper()
     all_atom_names = structure.atoms["name"].tolist()
     all_atom_present = structure.atoms["is_present"].tolist()
     all_coords = structure.coords["coords"]
@@ -635,6 +638,7 @@ def structure_to_biotite_atoms(structure: Structure, atom_mask=None):
     out_elements: list[str] = []
 
     for chain in structure.chains:
+        chain_mol_type = int(chain["mol_type"])
         res_start = int(chain["res_idx"])
         res_end = res_start + int(chain["res_num"])
         for res in structure.residues[res_start:res_end]:
@@ -650,7 +654,7 @@ def structure_to_biotite_atoms(structure: Structure, atom_mask=None):
                     continue
                 atom_name = all_atom_names[atom_idx]
                 element = elem_from_name(atom_name, res_name)
-                if fake_upper in atom_name or mask_upper in atom_name:
+                if is_fake_or_mask_atom_name(atom_name, chain_mol_type):
                     continue
                 keep_indices.append(atom_idx)
                 out_res_names.append(res_name)
@@ -960,7 +964,7 @@ def _get_motif_set_cached(modality="antibody", peptide_type="linear"):
             ("MetOx", re.compile(r"M")),
             ("Hydro", re.compile(r"NP")),
             ("IntBind", re.compile(r"GPR|RGD|RYD|LDV|DGE|KGD|NGR")),
-            ("Polyreactive", re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|WxW")),
+            ("Polyreactive", re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|W.W")),
             ("AggPatch", re.compile(r"FHW")),
             ("ViscPatch", re.compile(r"HYF|HWH")),
         )

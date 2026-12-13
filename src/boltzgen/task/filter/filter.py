@@ -508,7 +508,48 @@ class Filter(Task):
 
         print(f"Total number of designs: {len(self.df):>5}")
         before = len(self.df)
-        self.df = self.df.drop_duplicates(subset="designed_sequence", keep="first")
+        if before > 1 and self.df["designed_sequence"].duplicated().any():
+            # Rank duplicate sequences using configured filter pass counts and active
+            # ranking metrics so the best passing structure per sequence is kept.
+            pass_counts = np.zeros(len(self.df), dtype=np.float64)
+            for rule in self.filters:
+                if rule["feature"] in self.df.columns:
+                    pass_counts += self._filter_pass_mask(rule).to_numpy(dtype=np.float64)
+            _, max_rank_vals = self._compute_max_rank_from_metrics(
+                pass_counts, require_present=True
+            )
+            tie_col = (
+                self.esmfold2_score_key
+                if self.use_esmfold2 and self.esmfold2_score_key in self.df.columns
+                else (
+                    "design_to_target_iptm"
+                    if "design_to_target_iptm" in self.df.columns
+                    else (
+                        "design_iptm"
+                        if "design_iptm" in self.df.columns
+                        else None
+                    )
+                )
+            )
+            tie_vals = (
+                pd.to_numeric(self.df[tie_col], errors="coerce")
+                .fillna(-np.inf)
+                .to_numpy(dtype=np.float64)
+                if tie_col is not None
+                else np.zeros(len(self.df), dtype=np.float64)
+            )
+            rmsd_vals = (
+                pd.to_numeric(self.df["filter_rmsd"], errors="coerce")
+                .fillna(np.inf)
+                .to_numpy(dtype=np.float64)
+                if "filter_rmsd" in self.df.columns
+                else np.zeros(len(self.df), dtype=np.float64)
+            )
+            order = np.lexsort((rmsd_vals, -tie_vals, max_rank_vals, -pass_counts))
+            keep_idx = self.df.iloc[order].drop_duplicates(
+                subset="designed_sequence", keep="first"
+            ).index
+            self.df = self.df.loc[self.df.index.isin(keep_idx)]
         msg = f"Duplicates found: {before - len(self.df)}. Removing duplicates. {len(self.df)} designs remain.\n"
         print(msg)
 
@@ -520,6 +561,60 @@ class Filter(Task):
         else:
             passed = values >= rule["threshold"]
         return passed.fillna(value=False)
+
+    def _rank_metric_column(
+        self, values: pd.Series, num_passed: np.ndarray
+    ) -> np.ndarray:
+        if pd.api.types.is_bool_dtype(values):
+            numeric_vals = values.astype("float64")
+        else:
+            numeric_vals = pd.to_numeric(values, errors="coerce")
+        vals_np = numeric_vals.fillna(-np.inf).to_numpy(dtype=np.float64)
+        n_rows = len(vals_np)
+        order = np.lexsort((-vals_np, -num_passed))
+        sorted_passed = num_passed[order]
+        sorted_vals = vals_np[order]
+        ranks = np.empty(n_rows, dtype=np.int64)
+        ranks[order[0]] = 1
+        for pos in range(1, n_rows):
+            cur = order[pos]
+            prev = order[pos - 1]
+            if (
+                sorted_passed[pos] == sorted_passed[pos - 1]
+                and sorted_vals[pos] == sorted_vals[pos - 1]
+            ):
+                ranks[cur] = ranks[prev]
+            else:
+                ranks[cur] = pos + 1
+        return ranks
+
+    def _compute_max_rank_from_metrics(
+        self, num_passed: np.ndarray, *, require_present: bool = False
+    ) -> tuple[pd.DataFrame, np.ndarray]:
+        n_rows = len(self.df)
+        rank_df = pd.DataFrame(index=self.df.index)
+        for col, inverse_importance in self.metrics.items():
+            if inverse_importance is None:
+                continue
+            if require_present and col not in self.df.columns:
+                continue
+            if n_rows == 0:
+                rank_df[f"rank_{col}"] = pd.Series(dtype=float, index=self.df.index)
+                continue
+            ranks = self._rank_metric_column(self.df[col], num_passed)
+            rank_df[f"rank_{col}"] = ranks / inverse_importance
+
+        if n_rows == 0:
+            max_rank = np.empty(0, dtype=np.float64)
+        elif rank_df.shape[1] == 0:
+            # No active ranking metrics: preserve filter pass count as primary key.
+            max_rank = self._rank_metric_column(
+                pd.Series(np.zeros(n_rows, dtype=np.float64), index=self.df.index),
+                num_passed,
+            ).astype(np.float64)
+        else:
+            max_rank = rank_df.max(axis=1).to_numpy(dtype=np.float64)
+        return rank_df, max_rank
 
     def filter_df(self):
         filter_cols = set()
@@ -595,13 +690,15 @@ class Filter(Task):
         self.df["absolute_score"] /= total_importance
 
         self.df["structure_confidence"] = 0.0
-        weight_sum = 0
+        weight_sum = 0.0
         for col in ["design_iiptm", "design_ptm", "min_design_to_target_pae"]:
-            weight = importances[col]
             norm_col = col + "_z"
-            weight_sum += abs(weight)
-            self.df["structure_confidence"] += weight * self.df[norm_col]
-        self.df["structure_confidence"] /= weight_sum
+            if norm_col in self.df.columns:
+                weight = importances[col]
+                weight_sum += abs(weight)
+                self.df["structure_confidence"] += weight * self.df[norm_col]
+        if weight_sum > 0:
+            self.df["structure_confidence"] /= weight_sum
 
         for flt in self.filters:
             feat = flt["feature"]
@@ -618,50 +715,67 @@ class Filter(Task):
 
 
     def sort_df(self):
-        rank_df = pd.DataFrame(index=self.df.index)
+        n_rows = len(self.df)
 
-        # 1. For each row, compute its rank according to each metric
-        # Scale the ranks by importance (divide by inverse_importance)
-        # Use the feature that we are ranking by AND the number of filters that a design passes. Thus the things that do not pass ass many filters (e.g. they dont pass all the filters) are at the end
-        for col, inverse_importance in self.metrics.items():
-            if self.metrics[col] is None:
-                continue
-
-            rank_df[f"rank_{col}"] = (
-                self.df[["num_filters_passed", col]]
-                .apply(tuple, axis=1)
-                .rank(method="min", ascending=False)
-                .astype(int)
-                / inverse_importance
-            )
+        # 1. For each row, compute its rank according to each metric.
+        # Scale the ranks by importance (divide by inverse_importance).
+        # Rank lexicographically on (num_filters_passed, metric) descending with NaNs
+        # placed deterministically last and boolean metrics cast safely to float64.
+        num_passed = (
+            pd.to_numeric(self.df["num_filters_passed"], errors="coerce")
+            .fillna(-np.inf)
+            .to_numpy(dtype=np.float64)
+        )
+        rank_df, max_rank = self._compute_max_rank_from_metrics(num_passed)
         self.df = pd.concat([self.df, rank_df], axis=1)
 
         # 2. For each row, find the max (worst) rank across the metrics.
         # This single value determines its final rank group.
-        self.df["max_rank"] = rank_df.max(axis=1)
+        if n_rows == 0:
+            self.df["max_rank"] = pd.Series(dtype=float, index=self.df.index)
+        else:
+            self.df["max_rank"] = max_rank
 
         # 3. Sort by this new max_rank and then create the final dense rank,
         # which is equivalent to the original 'rank_counter'.
         self.df = self.df.sort_values("max_rank")
-        self.df["secondary_rank"] = self.df["max_rank"].rank(method="dense").astype(int)
+        if n_rows == 0:
+            self.df["secondary_rank"] = pd.Series(dtype=int, index=self.df.index)
+            self.df["final_rank"] = pd.Series(dtype=int, index=self.df.index)
+            self.df["quality_score"] = pd.Series(dtype=float, index=self.df.index)
+        else:
+            self.df["secondary_rank"] = (
+                self.df["max_rank"].rank(method="dense").astype(int)
+            )
 
-        # sort by ranking and resolve ties via design_iptm
-        self.df = self.df.sort_values(
-            by=[
-                "secondary_rank",
+            # sort by ranking and resolve ties via primary confidence score
+            tie_col = (
                 self.esmfold2_score_key
                 if self.use_esmfold2
                 else (
                     "design_to_target_iptm"
                     if "design_to_target_iptm" in self.df
                     else "design_iptm"
-                ),
-            ],
-            ascending=[True, False],
-        )
+                )
+            )
+            sort_cols = ["secondary_rank"]
+            sort_asc = [True]
+            if tie_col in self.df.columns:
+                sort_cols.append(tie_col)
+                sort_asc.append(False)
+            self.df = self.df.sort_values(
+                by=sort_cols,
+                ascending=sort_asc,
+                na_position="last",
+            )
 
-        self.df["final_rank"] = np.arange(1, len(self.df) + 1)
-        self.df["quality_score"] = 1 - (self.df["final_rank"] - 1) / (len(self.df) - 1)
+            self.df["final_rank"] = np.arange(1, n_rows + 1)
+            if n_rows == 1:
+                self.df["quality_score"] = 1.0
+            else:
+                self.df["quality_score"] = 1 - (self.df["final_rank"] - 1) / (
+                    n_rows - 1
+                )
 
         # Reorder columns
         priority_col_candidates = [
@@ -686,7 +800,7 @@ class Filter(Task):
             "filter_rmsd",
             "designfolding-filter_rmsd"
             if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsd"
+            else "filter_rmsd",
             "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
             "plip_hbonds" + ("_refolded" if self.from_inverse_folded else ""),
             "delta_sasa_refolded",
@@ -697,7 +811,9 @@ class Filter(Task):
             "helix",
             "sheet",
         ]
-        priority_cols = [c for c in priority_col_candidates if c in self.df.columns]
+        priority_cols = list(
+            dict.fromkeys(c for c in priority_col_candidates if c in self.df.columns)
+        )
 
         other_cols = [col for col in self.df.columns if col not in priority_cols]
         new_column_order = priority_cols + other_cols
@@ -776,50 +892,60 @@ class Filter(Task):
         self.diverse_selection = diverse_selection
         self.df_div = self.df_m.iloc[diverse_selection].reset_index(drop=True)
 
-    def select_lazy_greedy(self, k, quality, sim_fn):
-        # Handle edge case where we have fewer items than requested
-        if len(quality) <= k:
-            return list(range(len(quality)))
+    def _find_size_bucket(self, seq_len: int) -> int:
+        for idx, bucket_size in enumerate(self.size_buckets):
+            if bucket_size["min"] <= seq_len < bucket_size["max"]:
+                return idx
+        return len(self.size_buckets)
 
-        selected = [int(np.argmax(quality))]
-        remaining = set(range(len(quality))) - set(selected)
+    def _bucket_has_capacity(self, bucket_idx: int, buckets: np.ndarray) -> bool:
+        if bucket_idx == len(self.size_buckets):
+            return True
+        return buckets[bucket_idx] < self.size_buckets[bucket_idx]["num_designs"]
+
+    def select_lazy_greedy(self, k, quality, sim_fn):
+        n_items = len(quality)
+        if n_items == 0 or k <= 0:
+            return []
+        # Fast path only when no size-bucket caps are active.
+        if n_items <= k and not self.size_buckets:
+            return list(range(n_items))
+
+        buckets = np.zeros(len(self.size_buckets) + 1, dtype=np.int64)
+        item_buckets = [
+            self._find_size_bucket(len(self.df_m["sequence"][i].replace(":", "")))
+            for i in range(n_items)
+        ]
+
+        # Pick the highest-quality eligible item as seed.
+        first = None
+        for idx in np.argsort(-np.asarray(quality, dtype=np.float64), kind="stable"):
+            idx = int(idx)
+            if self._bucket_has_capacity(item_buckets[idx], buckets):
+                first = idx
+                break
+        if first is None:
+            return []
+
+        selected = [first]
+        buckets[item_buckets[first]] += 1
+        remaining = set(range(n_items)) - {first}
 
         heap = []
         for i in remaining:
+            if not self._bucket_has_capacity(item_buckets[i], buckets):
+                continue
             div = 1 - sim_fn(i, selected[0])
             gain = (1 - self.alpha) * quality[i] + self.alpha * div
             heapq.heappush(heap, (-gain, i))
 
-        buckets = np.zeros(len(self.size_buckets) + 1)
-        first = selected[0]
-        first_len = len(self.df_m["sequence"][first].replace(":", ""))
-        for idx, bucket_size in enumerate(self.size_buckets):
-            if first_len >= bucket_size["min"] and first_len < bucket_size["max"]:
-                buckets[idx] += 1
-                break
         for _ in tqdm(
             range(k - 1), desc="Performing lazy greedy diversity optimization."
         ):
-            while True:
+            while heap:
                 neg_gain, cand = heapq.heappop(heap)
-                num_design = len(self.df_m["sequence"][cand].replace(":", ""))
-                bucket_idx = None
-                for idx, bucket_size in enumerate(self.size_buckets):
-                    if (
-                        num_design < bucket_size["max"]
-                        and num_design >= bucket_size["min"]
-                    ):
-                        bucket_idx = idx
-
-                if bucket_idx is None:
-                    bucket_idx = len(self.size_buckets)
-
-                bucket_full = (
-                    not bucket_idx == len(self.size_buckets)
-                    and buckets[bucket_idx]
-                    == self.size_buckets[bucket_idx]["num_designs"]
-                )
-                if bucket_full:
+                bucket_idx = item_buckets[cand]
+                if not self._bucket_has_capacity(bucket_idx, buckets):
                     continue
 
                 true_div = 1 - max(sim_fn(cand, j) for j in selected)
@@ -832,38 +958,45 @@ class Filter(Task):
                     remaining.remove(cand)
                     buckets[bucket_idx] += 1
                     break
+            else:
+                break
         return sorted(selected)
 
     def prepare_visualization(self):
-        summary_metrics = [
-            "num_design",
-            "filter_rmsd",
-            "designfolding-filter_rmsd"
-            if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsddesign_ptm",
-            "design_iptm",
-            "design_to_target_iptm"
-            if "design_to_target_iptm" in self.df
-            else "design_iptm",
-            "min_design_to_target_pae"
-            if "min_design_to_target_pae" in self.df
-            else "min_interaction_pae",
-            "design_ipsae_min"
-            if "design_ipsae_min" in self.df
-            else "design_iptm",
-            "design_to_target_ipsae"
-            if "design_to_target_ipsae" in self.df
-            else "design_iptm",
-            "delta_sasa_refolded"
-            if self.from_inverse_folded
-            else "delta_sasa_original",
-            "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
-            "plip_hbonds" + ("_refolded" if self.from_inverse_folded else ""),
-        ]
+        summary_metrics = list(
+            dict.fromkeys(
+                [
+                    "num_design",
+                    "filter_rmsd",
+                    "designfolding-filter_rmsd"
+                    if "designfolding-filter_rmsd" in self.df
+                    else "filter_rmsd",
+                    "design_ptm",
+                    "design_iptm",
+                    "design_to_target_iptm"
+                    if "design_to_target_iptm" in self.df
+                    else "design_iptm",
+                    "min_design_to_target_pae"
+                    if "min_design_to_target_pae" in self.df
+                    else "min_interaction_pae",
+                    "design_ipsae_min"
+                    if "design_ipsae_min" in self.df
+                    else "design_iptm",
+                    "design_to_target_ipsae"
+                    if "design_to_target_ipsae" in self.df
+                    else "design_iptm",
+                    "delta_sasa_refolded"
+                    if self.from_inverse_folded
+                    else "delta_sasa_original",
+                    "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
+                    "plip_hbonds" + ("_refolded" if self.from_inverse_folded else ""),
+                ]
+            )
+        )
 
         # Scatter pairs (each will be one page)
         extra_pairs = [
-            ("num_design", "rank"),
+            ("num_design", "final_rank"),
             (
                 "num_design",
                 "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
@@ -874,7 +1007,9 @@ class Filter(Task):
             ),
             (
                 "num_design",
-                "delta_sasa" + ("_refolded" if self.from_inverse_folded else ""),
+                "delta_sasa_refolded"
+                if self.from_inverse_folded
+                else "delta_sasa_original",
             ),
             (
                 "num_design",
@@ -931,7 +1066,8 @@ class Filter(Task):
             "filter_rmsd",
             "designfolding-filter_rmsd"
             if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsddesign_ptm",
+            else "filter_rmsd",
+            "design_ptm",
             "design_to_target_iptm"
             if "design_to_target_iptm" in self.df
             else "design_iptm",

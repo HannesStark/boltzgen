@@ -104,11 +104,19 @@ def map_modified_residue_to_res_type(chain, res, map_to_closest_residue=False):
         )
 
         if chain["mol_type"] == const.chain_type_ids["PROTEIN"]:
-            token_type_name = prot_letter_to_token[modified_letter]
+            token_type_name = prot_letter_to_token.get(
+                modified_letter, const.unk_token["PROTEIN"]
+            )
         elif chain["mol_type"] == const.chain_type_ids["DNA"]:
-            token_type_name = const.dna_letter_to_token[modified_letter]
+            dna_letter = "T" if modified_letter == "U" else modified_letter
+            token_type_name = const.dna_letter_to_token.get(
+                dna_letter, const.unk_token["DNA"]
+            )
         elif chain["mol_type"] == const.chain_type_ids["RNA"]:
-            token_type_name = const.rna_letter_to_token[modified_letter]
+            rna_letter = "U" if modified_letter == "T" else modified_letter
+            token_type_name = const.rna_letter_to_token.get(
+                rna_letter, const.unk_token["RNA"]
+            )
         else:
             msg = "Only polymers should be present here"
             raise Exception(msg)

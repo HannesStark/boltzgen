@@ -1,5 +1,6 @@
 import os
 import pickle
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -207,7 +208,7 @@ class FoldingWriter(BasePredictionWriter):
                 "token_level_confidence",
                 "coords_traj",
                 "x0_coords_traj",
-            ):
+            ) or isinstance(prediction[k], dict):
                 continue
             else:
                 prediction_out[k] = prediction[k][0]
@@ -504,6 +505,9 @@ class DesignWriter(BasePredictionWriter):
                     sample[k] = prediction[k][0]
                     native[k] = batch[k][0]
 
+            sample_raw = (
+                copy.deepcopy(sample) if (self.save_traj or self.save_x0_traj) else None
+            )
             if self.atom14:
                 sample = res_from_atom14(sample)
             elif self.atom37:
@@ -664,15 +668,16 @@ class DesignWriter(BasePredictionWriter):
                     for idx, frame in tqdm(
                         enumerate(aligned), desc="Writing traj.", total=len(aligned)
                     ):
-                        sample["coords"] = frame
+                        frame_sample = copy.deepcopy(sample_raw)
+                        frame_sample["coords"] = frame
                         if self.atom14:
-                            sample = res_from_atom14(sample)
+                            frame_sample = res_from_atom14(frame_sample)
                         elif self.atom37:
-                            sample = res_from_atom37(sample)
+                            frame_sample = res_from_atom37(frame_sample)
                         else:
                             raise ValueError("Either atom14 or atom37 must be true")
 
-                        str_frame, _, _ = Structure.from_feat(sample)
+                        str_frame, _, _ = Structure.from_feat(frame_sample)
                         pdbs.append(to_pdb(str_frame))
                         all_coords.append(str_frame.coords)
                         ensemble.append(
@@ -711,15 +716,16 @@ class DesignWriter(BasePredictionWriter):
                     for idx, frame in tqdm(
                         enumerate(aligned), desc="Writing x0 traj.", total=len(aligned)
                     ):
-                        sample["coords"] = frame
+                        frame_sample = copy.deepcopy(sample_raw)
+                        frame_sample["coords"] = frame
                         if self.atom14:
-                            sample = res_from_atom14(sample)
+                            frame_sample = res_from_atom14(frame_sample)
                         elif self.atom37:
-                            sample = res_from_atom37(sample)
+                            frame_sample = res_from_atom37(frame_sample)
                         else:
                             raise ValueError("Either atom14 or atom37 must be true")
 
-                        str_frame, _, _ = Structure.from_feat(sample)
+                        str_frame, _, _ = Structure.from_feat(frame_sample)
                         pdbs.append(to_pdb(str_frame))
                         all_coords.append(str_frame.coords)
                         ensemble.append(

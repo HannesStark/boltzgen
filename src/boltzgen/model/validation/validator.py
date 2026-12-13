@@ -222,9 +222,9 @@ class Validator(nn.Module):
                 pred_d=pred_dist_i,
             )
 
-        for key in disto_lddt_dict_:
-            disto_lddt_dict[key][k, 0] = disto_lddt_dict_[key].item()
-            disto_total_dict[key][k, 0] = disto_total_dict_[key].item()
+            for key in disto_lddt_dict_:
+                disto_lddt_dict[key][k, 0] = disto_lddt_dict_[key].item()
+                disto_total_dict[key][k, 0] = disto_total_dict_[key].item()
 
         for key in disto_lddt_dict:
             # Take min over distograms and average over conformers. Add batch dimension.
@@ -356,22 +356,57 @@ class Validator(nn.Module):
                     torch.arange(n_samples), best_complex_idx
                 ].mean(dim=0)[None]
 
-        else:
-            # Take average across conformers in ensemble.
+            # Diversity across diffusion samples (std across samples, averaged over conformers)
+            suffix = ":diversity"
             for key in all_lddt_dict:
-                for suffix in [":recall", ":precision"]:
-                    best_lddt_dict[key + suffix] = (
-                        all_lddt_dict[key].max(dim=1).values[None]
-                    )  # (sample, K) -> (B=1, samples=1)
-                    best_total_dict[key + suffix] = (
-                        all_total_dict[key].max(dim=1).values[None]
-                    )
-                    best_complex_lddt_dict[key + suffix] = (
-                        all_lddt_dict[key].max(dim=1).values[None]
-                    )
-                    best_complex_total_dict[key + suffix] = (
-                        all_total_dict[key].max(dim=1).values[None]
-                    )
+                div_val = all_lddt_dict[key].std(dim=0).mean(dim=0)[None]
+                div_tot = all_total_dict[key].mean(dim=(0, 1))[None]
+                best_lddt_dict[key + suffix] = div_val
+                best_total_dict[key + suffix] = div_tot
+                best_complex_lddt_dict[key + suffix] = div_val
+                best_complex_total_dict[key + suffix] = div_tot
+
+        else:
+            # With a single sample (shape (1, K)):
+            # - recall averages across ground-truth conformers
+            # - precision takes the best-matching conformer and pairs it with that
+            #   conformer's own weight (matching the n_samples > 1 formula).
+            complex_total = 0
+            complex_lddt = 0
+            for key in all_lddt_dict:
+                complex_lddt += all_lddt_dict[key] * all_total_dict[key]
+                complex_total += all_total_dict[key]
+            complex_lddt = complex_lddt / (complex_total + 1e-7)
+            best_complex_idx = complex_lddt.argmax(dim=1)
+            row0 = torch.arange(1, device=best_complex_idx.device)
+
+            for key in all_lddt_dict:
+                best_lddt_dict[key + ":recall"] = (
+                    all_lddt_dict[key].mean(dim=1)[None]
+                )
+                best_total_dict[key + ":recall"] = (
+                    all_total_dict[key].mean(dim=1)[None]
+                )
+                best_complex_lddt_dict[key + ":recall"] = (
+                    all_lddt_dict[key].mean(dim=1)[None]
+                )
+                best_complex_total_dict[key + ":recall"] = (
+                    all_total_dict[key].mean(dim=1)[None]
+                )
+
+                best_idx = all_lddt_dict[key].argmax(dim=1)
+                best_lddt_dict[key + ":precision"] = all_lddt_dict[key][
+                    row0, best_idx
+                ][None]
+                best_total_dict[key + ":precision"] = all_total_dict[key][
+                    row0, best_idx
+                ][None]
+                best_complex_lddt_dict[key + ":precision"] = all_lddt_dict[key][
+                    row0, best_complex_idx
+                ][None]
+                best_complex_total_dict[key + ":precision"] = all_total_dict[key][
+                    row0, best_complex_idx
+                ][None]
                 suffix = ":diversity"
                 best_lddt_dict[key + suffix] = torch.tensor([0.0]).to(model.device)
                 best_total_dict[key + suffix] = torch.tensor([1.0]).to(model.device)
@@ -594,6 +629,14 @@ class Validator(nn.Module):
                     else avg_lddt[idx_dataset][m].item()
                 )
                 self.fold_metrics["lddt"][idx_dataset][m].reset()
+                for extra_suffix in (":precision", ":diversity"):
+                    extra_key = m_ + extra_suffix
+                    if extra_key in self.fold_metrics["lddt"][idx_dataset]:
+                        self.fold_metrics["lddt"][idx_dataset][extra_key].reset()
+                for suffix_c in (":recall", ":precision", ":diversity"):
+                    c_key = m_ + suffix_c
+                    if c_key in self.fold_metrics["complex_lddt"][idx_dataset]:
+                        self.fold_metrics["complex_lddt"][idx_dataset][c_key].reset()
                 model.log(
                     f"{logname}/lddt_{m_}{dataset_name}",
                     avg_lddt[idx_dataset][m],

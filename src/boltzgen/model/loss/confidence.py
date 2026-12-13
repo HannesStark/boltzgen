@@ -389,13 +389,20 @@ def get_target_pae(
             ((true_coords_transformed - pred_coords_transformed) ** 2).sum(-1) + 1e-8
         )
 
-        # Compute mask for the pae loss
-        b_true_resolved_mask = true_coords_resolved_mask[
-            torch.arange(B // multiplicity)[:, None, None].to(
-                pred_coords_transformed.device
-            ),
-            frame_true_atom_b,
-        ]
+        # Compute mask for the pae loss, preserving both batch and multiplicity dimensions.
+        b_orig = B // multiplicity
+        if true_coords_resolved_mask.shape[0] == B:
+            resolved_bm = true_coords_resolved_mask.reshape(b_orig, multiplicity, -1)
+            b_true_resolved_mask = resolved_bm[
+                torch.arange(b_orig, device=pred_coords_transformed.device)[:, None, None],
+                torch.arange(multiplicity, device=pred_coords_transformed.device)[None, :, None],
+                frame_true_atom_b,
+            ]
+        else:
+            b_true_resolved_mask = true_coords_resolved_mask[
+                torch.arange(b_orig, device=pred_coords_transformed.device)[:, None, None],
+                frame_true_atom_b,
+            ]
 
         pair_mask = (
             mask_frame_true[:, None, :, None]  # if true frame is invalid

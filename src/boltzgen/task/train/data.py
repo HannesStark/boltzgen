@@ -524,6 +524,7 @@ class TrainingDataset(torch.utils.data.Dataset):
                 atom37=self.atom37,
                 design=self.design,
                 disulfide_prob=self.disulfide_prob,
+                disulfide_on=self.disulfide_on,
                 inverse_fold=self.inverse_fold,
             )
         except Exception as e:  # noqa: BLE001
@@ -638,14 +639,18 @@ class ValidationDataset(torch.utils.data.Dataset):
         self.disulfide_on = disulfide_on
 
     def __getitem__(self, idx: int) -> Structure:
-        """Get an item from the dataset.
+        """Get an item from the dataset with bounded fallback instead of unbounded recursion."""
+        total = len(self)
+        candidates = [idx] + [i for i in range(min(total, 16)) if i != idx]
+        for candidate_idx in candidates:
+            item = self._load_item(candidate_idx)
+            if item is not None:
+                return item
+        raise RuntimeError(
+            f"ValidationDataset failed to load sample {idx} and all {len(candidates) - 1} fallback samples."
+        )
 
-        Returns
-        -------
-        Dict[str, Tensor]
-            The sampled data features.
-
-        """
+    def _load_item(self, idx: int) -> Optional[Dict[str, Tensor]]:
         # Set random state
         seed = self.seed if self.overfit is None else None
         random = np.random.default_rng(seed)
@@ -668,14 +673,16 @@ class ValidationDataset(torch.utils.data.Dataset):
             structure = load_structure(record, dataset.struct_dir)
         except Exception as e:  # noqa: BLE001
             print(f"Failed to load input for {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return None
 
         # Tokenize structure
         try:
-            tokenized = dataset.tokenizer.tokenize(structure)
+            tokenized = dataset.tokenizer.tokenize(
+                structure, inverse_fold=self.inverse_fold
+            )
         except Exception as e:  # noqa: BLE001
             print(f"Tokenizer failed on {record.id} with error {e}. Skipping.")  # noqa: T201
-            return self.__getitem__(0)
+            return None
 
         # Compute crop
         try:
@@ -694,7 +701,7 @@ class ValidationDataset(torch.utils.data.Dataset):
                     raise ValueError(msg)  # noqa: TRY301
         except Exception as e:  # noqa: BLE001
             print(f"Cropper failed on {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return None
 
         # Get unique chains
         chain_ids = set(np.unique(tokenized.tokens["asym_id"]).tolist())
@@ -704,7 +711,7 @@ class ValidationDataset(torch.utils.data.Dataset):
             msas = load_msas(chain_ids, record, dataset.msa_dir)
         except Exception as e:  # noqa: BLE001
             print(f"MSA loading failed for {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return None
 
         # Select which tokens to design
         try:
@@ -715,7 +722,7 @@ class ValidationDataset(torch.utils.data.Dataset):
         except Exception as e:  # noqa: BLE001
             print(f"Selector failed on {sample.record_id} with error {e}. Skipping.")  # noqa: T201
             traceback.print_exc()  # noqa: T201
-            return self.__getitem__(0)
+            return None
         structure = tokenized.structure
 
         try:
@@ -732,7 +739,7 @@ class ValidationDataset(torch.utils.data.Dataset):
             molecules.update(load_molecules(self.moldir, mol_names))
         except Exception as e:  # noqa: BLE001
             print(f"Molecule loading failed for {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return None
 
         # Finalize input data
         input_data = Input(
@@ -774,12 +781,12 @@ class ValidationDataset(torch.utils.data.Dataset):
             )
         except Exception as e:  # noqa: BLE001
             print(f"Featurizer failed on {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return None
 
         # Check that there is enough stuff to design in the inverse folding case so we have no nan losses
         if self.inverse_fold and features["design_mask"].sum() < 3:
             print(f"Skipping {record.id}. Fewer than 3 design residues.")
-            return self.__getitem__(0)
+            return None
 
         # Set template features
         template_features = load_dummy_templates(
@@ -1155,7 +1162,7 @@ class TrainingDataModule(pl.LightningDataModule):
                 self._val_set,
                 batch_size=self.cfg.val_batch_size,
                 num_workers=self.cfg.num_workers if not self.inverse_fold else 1,
-                pin_memory=self.cfg.num_workers if not self.inverse_fold else False,
+                pin_memory=self.cfg.pin_memory if not self.inverse_fold else False,
                 shuffle=False,
                 collate_fn=collate,
             )

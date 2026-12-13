@@ -5,7 +5,12 @@ from collections import defaultdict
 import gemmi
 
 from boltzgen.data import const
-from boltzgen.data.data import Structure, elem_from_name
+from boltzgen.data.data import (
+    Structure,
+    elem_from_name,
+    is_fake_or_mask_atom_name,
+    map_chain_names_unique,
+)
 
 
 def _create_gemmi_model(model_num: int) -> gemmi.Model:
@@ -60,24 +65,12 @@ def to_mmcif(
     chain_to_entity_id = {}
     entity_key_to_id = {}
     entity_counter = 1
-    chain_names = [re.sub(r"\d+", "", c["name"]) for c in structure.chains]
-    chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
-        reversed(string.digits)
-    )
-    used_names = []
-    old_to_new_chainid = {}
-    for chain in structure.chains:
-        old_chainid = chain["name"].item()
-
-        new_chainid = re.sub(r"\d+", "", old_chainid)
-        if new_chainid in used_names:
-            # Find next unused chain ID from the pool
-            for candidate in chain_id_pool:
-                if candidate not in chain_names and candidate not in used_names:
-                    new_chainid = candidate
-                    break
-        old_to_new_chainid[old_chainid] = new_chainid
-        used_names.append(new_chainid)
+    mapped_chain_ids = map_chain_names_unique(structure.chains, strip_digits=True)
+    old_to_new_chainid = {
+        chain["name"].item(): new_id
+        for chain, new_id in zip(structure.chains, mapped_chain_ids)
+    }
+    for chain, new_chainid in zip(structure.chains, mapped_chain_ids):
 
         residues = structure.residues[
             chain["res_idx"] : chain["res_idx"] + chain["res_num"]
@@ -116,9 +109,7 @@ def to_mmcif(
         chain_to_entity_id[new_chainid] = entity_key_to_id[entity_key]
 
     label_seq_dict = defaultdict(list)
-    for chain in structure.chains:
-        old_chainid = chain["name"].item()
-        chain_id = old_to_new_chainid[old_chainid]
+    for chain, chain_id in zip(structure.chains, mapped_chain_ids):
 
         gemmi_chain = gemmi.Chain(chain_id)
 
@@ -167,10 +158,9 @@ def to_mmcif(
                 atom_name = atom["name"].item()
                 element = elem_from_name(atom_name, res_name)
 
-                # Skip fake atoms
-                if not write_fake_atoms and (
-                    const.fake_element.upper() in atom_name
-                    or const.mask_element.upper() in atom_name
+                # Skip fake/mask atoms on polymer residues without colliding with real ligand atoms.
+                if not write_fake_atoms and is_fake_or_mask_atom_name(
+                    atom_name, int(chain["mol_type"])
                 ):
                     assert (
                         element == const.fake_element or element == const.mask_element

@@ -1,4 +1,5 @@
 import itertools
+import math
 import os
 import pickle
 from pathlib import Path
@@ -308,10 +309,21 @@ def minimum_lddt_symmetry_coords(
         coords[:, : len(crop_to_all_atom_map)], coords[:, : len(crop_to_all_atom_map)]
     )
 
-    # Check best symmetry on chain swap
+    # Check best symmetry on chain swap, scoring the unpermuted identity baseline first
+    # so symmetry selection can never degrade an already-aligned prediction.
     best_true_coords = all_coords[:, crop_to_all_atom_map].clone()
     best_true_resolved_mask = all_resolved_mask[crop_to_all_atom_map].clone()
     best_lddt = -1.0
+    if torch.sum(best_true_resolved_mask) > 3:
+        dmat_identity = torch.cdist(best_true_coords, best_true_coords)
+        identity_pair_mask = (
+            best_true_resolved_mask[:, None]
+            * best_true_resolved_mask[None, :]
+            * (1 - torch.eye(len(best_true_resolved_mask))).to(best_true_resolved_mask)
+        )
+        best_lddt = lddt_dist(
+            dmat_predicted, dmat_identity, identity_pair_mask, cutoff=15.0, per_atom=False
+        )[0].item()
     for c in chain_symmetries:
         true_all_coords = all_coords.clone()
         true_all_resolved_mask = all_resolved_mask.clone()
@@ -672,22 +684,9 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
 
     # Compute the symmetries between chains
     symmetries = []
-    swaps = []
     for i, chain in enumerate(structure.chains):
         start = chain_atom_idx[i]
         end = start + chain_atom_num[i]
-
-        if chain_in_crop[i]:
-            possible_swaps = []
-            for j, chain2 in enumerate(structure.chains):
-                start2 = chain_atom_idx[j]
-                end2 = start2 + chain_atom_num[j]
-                if (
-                    chain["entity_id"] == chain2["entity_id"]
-                    and end - start == end2 - start2
-                ):
-                    possible_swaps.append((start, end, start2, end2, i, j))
-            swaps.append(possible_swaps)
 
         found = False
         for symmetry_idx, symmetry in enumerate(symmetries):
@@ -703,17 +702,84 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
                     (i, start, end, chain_in_crop[i], chain["mol_type"])
                 )
                 found = True
+                break
         if not found:
             symmetries.append([(i, start, end, chain_in_crop[i], chain["mol_type"])])
 
-    combinations = itertools.product(*swaps)
-    # to avoid combinatorial explosion, bound the number of combinations even considered
-    combinations = list(itertools.islice(combinations, max_n_symmetries * 10))
-    # filter for all chains getting a different assignment
-    combinations = [c for c in combinations if all_different_after_swap(c)]
+    # Generate injective per-symmetry-group assignments directly via permutations,
+    # always preserving the identity assignment first so symmetry selection never
+    # loses the unpermuted ground truth on large homomers.
+    group_assignments = []
+    per_group_limit = max(1, max_n_symmetries * 2)
+    for sym_group in symmetries:
+        src_chains = [entry for entry in sym_group if entry[3]]
+        if not src_chains:
+            continue
+        identity_assign = tuple(
+            (src[1], src[2], src[1], src[2], src[0], src[0]) for src in src_chains
+        )
+        group_perms = [identity_assign]
+        seen_perms = {identity_assign}
+        total_perms = math.perm(len(sym_group), len(src_chains))
+        if total_perms <= per_group_limit:
+            for perm in itertools.permutations(sym_group, len(src_chains)):
+                assign = tuple(
+                    (src[1], src[2], dst[1], dst[2], src[0], dst[0])
+                    for src, dst in zip(src_chains, perm)
+                )
+                if assign not in seen_perms:
+                    seen_perms.add(assign)
+                    group_perms.append(assign)
+        else:
+            # Sample diverse random injective assignments across the full permutation space.
+            attempts = 0
+            max_attempts = per_group_limit * 4
+            while len(group_perms) < per_group_limit and attempts < max_attempts:
+                attempts += 1
+                perm = random.sample(sym_group, len(src_chains))
+                assign = tuple(
+                    (src[1], src[2], dst[1], dst[2], src[0], dst[0])
+                    for src, dst in zip(src_chains, perm)
+                )
+                if assign not in seen_perms:
+                    seen_perms.add(assign)
+                    group_perms.append(assign)
+        group_assignments.append(group_perms)
 
-    if len(combinations) > max_n_symmetries:
-        combinations = random.sample(combinations, max_n_symmetries)
+    if group_assignments and max_n_symmetries > 0:
+        total_combos = math.prod(len(g) for g in group_assignments)
+        if total_combos <= max_n_symmetries * 10:
+            combinations = [
+                tuple(item for group_tuple in combo for item in group_tuple)
+                for combo in itertools.product(*group_assignments)
+            ]
+            if len(combinations) > max_n_symmetries:
+                if max_n_symmetries == 1:
+                    combinations = combinations[:1]
+                else:
+                    combinations = [combinations[0]] + random.sample(
+                        combinations[1:], max_n_symmetries - 1
+                    )
+        else:
+            # Sample uniformly across the full Cartesian product so earlier groups
+            # are not starved by a lexicographic prefix, while pinning identity at [0].
+            identity_combo = tuple(
+                item for g in group_assignments for item in g[0]
+            )
+            combinations = [identity_combo]
+            seen_combos = {identity_combo}
+            attempts = 0
+            max_attempts = max_n_symmetries * 10
+            while len(combinations) < max_n_symmetries and attempts < max_attempts:
+                attempts += 1
+                combo = tuple(
+                    item for g in group_assignments for item in random.choice(g)
+                )
+                if combo not in seen_combos:
+                    seen_combos.add(combo)
+                    combinations.append(combo)
+    else:
+        combinations = []
 
     if len(combinations) == 0:
         combinations.append([])
@@ -768,11 +834,14 @@ def get_amino_acids_symmetries(cropped, backbone_only, atom14, atom37):
         if len(symmetries) > 0:
             residue_swaps = []
             for sym in symmetries:
-                sym_new_idx = [
-                    (i + start_index_crop, j + start_index_crop) for i, j in sym
-                ]
-                residue_swaps.append(sym_new_idx)
-            swaps.append(residue_swaps)
+                # Skip sidechain swap indices that exceed truncated backbone_only atom_num.
+                if all(i < atom_num and j < atom_num for i, j in sym):
+                    sym_new_idx = [
+                        (i + start_index_crop, j + start_index_crop) for i, j in sym
+                    ]
+                    residue_swaps.append(sym_new_idx)
+            if residue_swaps:
+                swaps.append(residue_swaps)
         # start_index_crop += token["atom_num"]
         start_index_crop += atom_num
 
@@ -989,8 +1058,8 @@ def get_ligand_symmetries(cropped, symmetries, return_physical_metrics=False):
             all_aromatic_6_ring_index = np.concatenate(
                 all_aromatic_6_ring_index, axis=1
             )
-            all_planar_double_bond_index = np.empty(
-                (6, 0), dtype=np.int64
+            all_planar_double_bond_index = np.concatenate(
+                all_planar_double_bond_index, axis=1
             )
         else:
             all_edge_index = np.empty((2, 0), dtype=np.int64)

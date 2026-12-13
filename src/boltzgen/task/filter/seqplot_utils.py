@@ -145,28 +145,60 @@ def align_peptide_sequences(sequences):
     aligner.open_gap_score = -11
     aligner.extend_gap_score = -1
 
-    # Start with first sequence as reference
-    aligned_seqs = [sequences[0]]
+    # Build a center-star alignment against sequences[0] so both deletions and
+    # insertions are preserved as explicit columns of uniform width.
+    ref = sequences[0]
+    ref_len = len(ref)
+    per_seq_parsed = []
+    max_ins = [0] * (ref_len + 1)
     alignment_scores = []
 
-    # Align each sequence to the reference
-    for i, seq in enumerate(sequences[1:], 1):
+    for seq in sequences[1:]:
         try:
-            alignment = aligner.align(sequences[0], seq)
+            alignment = aligner.align(ref, seq)
             if alignment:
-                # Get the QUERY sequence (the different one) with gaps
-                aligned_seq = str(alignment[0].query)
-
-                aligned_seqs.append(aligned_seq)
+                ref_aln = str(alignment[0][0])
+                qry_aln = str(alignment[0][1])
+                matched = ["-"] * ref_len
+                insertions = [""] * (ref_len + 1)
+                r_pos = 0
+                for r_ch, q_ch in zip(ref_aln, qry_aln):
+                    if r_ch == "-":
+                        insertions[r_pos] += q_ch
+                    else:
+                        matched[r_pos] = q_ch
+                        r_pos += 1
+                for slot in range(ref_len + 1):
+                    if len(insertions[slot]) > max_ins[slot]:
+                        max_ins[slot] = len(insertions[slot])
+                per_seq_parsed.append((matched, insertions))
                 alignment_scores.append(alignment[0].score)
             else:
-                aligned_seqs.append(seq)
+                per_seq_parsed.append(None)
                 alignment_scores.append(0)
         except Exception as e:
             print(f"      DEBUG: Alignment failed: {e}")
-            # Fallback: just add the sequence as-is
-            aligned_seqs.append(seq)
+            per_seq_parsed.append(None)
             alignment_scores.append(0)
+
+    def _assemble(matched: list[str], insertions: list[str]) -> str:
+        parts = []
+        for slot in range(ref_len):
+            ins = insertions[slot]
+            if max_ins[slot]:
+                parts.append(ins + "-" * (max_ins[slot] - len(ins)))
+            parts.append(matched[slot])
+        tail = insertions[ref_len]
+        if max_ins[ref_len]:
+            parts.append(tail + "-" * (max_ins[ref_len] - len(tail)))
+        return "".join(parts)
+
+    aligned_seqs = [_assemble(list(ref), [""] * (ref_len + 1))]
+    for seq, parsed in zip(sequences[1:], per_seq_parsed):
+        if parsed is not None:
+            aligned_seqs.append(_assemble(*parsed))
+        else:
+            aligned_seqs.append(seq)
     return aligned_seqs, alignment_scores
 
 
@@ -287,17 +319,21 @@ def cdr_logo(sequences, name):
     names = [f"seq_{i + 1}" for i in range(len(sequences))]
     temp_fasta = create_temp_fasta(sequences, names)
 
-    # Load chains using AbNumber
-    chains = []
-    for ch in Chain.from_fasta(
-        temp_fasta,
-        scheme="chothia",
-        cdr_definition="chothia",
-        as_generator=True,
-        allowed_species=["alpaca"],
-    ):
-        if ch.chain_type == "H":
-            chains.append(ch)
+    try:
+        # Load chains using AbNumber
+        chains = []
+        for ch in Chain.from_fasta(
+            temp_fasta,
+            scheme="chothia",
+            cdr_definition="chothia",
+            as_generator=True,
+            allowed_species=["alpaca"],
+        ):
+            if ch.chain_type == "H":
+                chains.append(ch)
+    finally:
+        if os.path.exists(temp_fasta):
+            os.remove(temp_fasta)
 
     # Generate composite figure
     fig, axes = plt.subplots(3, 1, figsize=(12, 8), constrained_layout=True)
@@ -345,7 +381,6 @@ def cdr_logo(sequences, name):
         bbox_to_anchor=(1.02, 0.5),
         borderaxespad=0.0,
     )
-    os.unlink(temp_fasta)
     return fig
 
 

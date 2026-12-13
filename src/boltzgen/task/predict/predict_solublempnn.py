@@ -7,8 +7,8 @@ from collections import defaultdict
 
 import torch
 import torch.nn.functional as F
-from omegaconf import ListConfig, OmegaConf
-from pytorch_lightning import LightningDataModule, LightningModule, Trainer
+from omegaconf import OmegaConf
+from pytorch_lightning import LightningDataModule, LightningModule
 
 from boltzgen._vendor.ligandmpnn import ProteinMPNN
 from boltzgen.data import const
@@ -312,17 +312,17 @@ class PredictSolubleMPNN(Task):
             callbacks = [self.writer]
             if os.environ.get("BOLTZGEN_PIPELINE_STEP"):
                 callbacks.append(PipelineProgressBar())
-            trainer_args = dict(self.trainer)
-            devices = trainer_args.get("devices", 1)
-            num_samples = len(self.data.predict_set)
-            if isinstance(devices, (list, tuple, ListConfig)):
-                trainer_args["devices"] = list(devices)[:num_samples]
-            elif isinstance(devices, int) and devices > num_samples:
-                trainer_args["devices"] = num_samples
-            trainer = Trainer(
-                default_root_dir=self.output, callbacks=callbacks, **trainer_args
+            from boltzgen.task.predict.predict import build_predict_trainer
+
+            trainer = build_predict_trainer(
+                self.trainer,
+                output=self.output,
+                callbacks=callbacks,
+                num_samples=len(self.data.predict_set),
+                slurm=False,
             )
             trainer.predict(model, datamodule=self.data, return_predictions=False)
+            trainer.strategy.barrier()
         finally:
             if self.matmul_precision is not None:
                 torch.set_float32_matmul_precision(prev_matmul_precision)

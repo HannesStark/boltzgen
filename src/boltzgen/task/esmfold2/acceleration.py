@@ -450,8 +450,17 @@ class AcceleratedInference:
             can_retry = self.persist_across_requests and "trunk" in self.graphs
             cpu_rng = torch.get_rng_state() if can_retry else None
             has_cuda = torch.cuda.is_available()
+            cuda_dev = (
+                next(self.model.parameters()).device
+                if has_cuda and any(True for _ in self.model.parameters())
+                else torch.device("cuda", torch.cuda.current_device())
+                if has_cuda
+                else None
+            )
             cuda_rng = (
-                torch.cuda.get_rng_state_all() if (can_retry and has_cuda) else None
+                torch.cuda.get_rng_state(cuda_dev)
+                if (can_retry and has_cuda and cuda_dev is not None and cuda_dev.type == "cuda")
+                else None
             )
             oom_retry = False
             try:
@@ -472,7 +481,7 @@ class AcceleratedInference:
                         torch.cuda.empty_cache()
                     torch.set_rng_state(cpu_rng)
                     if cuda_rng is not None:
-                        torch.cuda.set_rng_state_all(cuda_rng)
+                        torch.cuda.set_rng_state(cuda_rng, cuda_dev)
                     return sample_without_scalar_sync(
                         self.model.structure_head, *args, **kwargs
                     )

@@ -28,6 +28,8 @@ class RCSBValidator(Validator):
         out: Dict[str, torch.Tensor],
         idx_dataset: int,
         dataloader_idx: int,
+        n_samples: int = 1,
+        batch_idx: int = 0,
     ) -> None:
         """Compute features.
 

@@ -231,8 +231,8 @@ def get_experiment_conditions(
             break
 
     keys_ph = ["_exptl_crystal_grow.pH", "_pdbx_nmr_exptl_sample_conditions.pH"]
-    with contextlib.suppress(Exception):
-        for key in keys_ph:
+    for key in keys_ph:
+        with contextlib.suppress(Exception):
             ph = float(block.find([key])[0][0])
             break
 
@@ -303,8 +303,15 @@ def compute_covalent_ligands(
         res_2_id = connection.partner2.res_id.seqid
         res_2_id = str(res_2_id.num) + str(res_2_id.icode).strip()
 
-        subchain_1 = subchain_map[(chain_1_name, res_1_id)]
-        subchain_2 = subchain_map[(chain_2_name, res_2_id)]
+        subchain_1 = subchain_map.get((chain_1_name, res_1_id))
+        subchain_2 = subchain_map.get((chain_2_name, res_2_id))
+        if (
+            subchain_1 is None
+            or subchain_2 is None
+            or subchain_1 not in entities
+            or subchain_2 not in entities
+        ):
+            continue
 
         # If non-polymer or branched, add to set
         entity_1 = entities[subchain_1].entity_type.name
@@ -560,12 +567,13 @@ def parse_ccd_residue(  # noqa: PLR0915
     pdb_pos = {}
     bfactor = {}
     if is_present:
-        # Match atoms based on names
+        # Match atoms based on case-normalized names
         for atom in gemmi_mol:
             atom: gemmi.Atom
             pos = (atom.pos.x, atom.pos.y, atom.pos.z)
-            pdb_pos[atom.name] = pos
-            bfactor[atom.name] = atom.b_iso
+            key = atom.name.upper()
+            pdb_pos[key] = pos
+            bfactor[key] = atom.b_iso
     # Parse each atom in order of the reference mol
     atoms = []
     atom_idx = 0
@@ -574,18 +582,19 @@ def parse_ccd_residue(  # noqa: PLR0915
     for i, atom in enumerate(ref_mol.GetAtoms()):
         # Get atom name, charge, element and reference coordinates
         atom_name = atom.GetProp("name")
+        atom_name_upper = atom_name.upper()
 
         # If the atom is a leaving atom, skip if not in the PDB and is_covalent
         if (
             atom.HasProp("leaving_atom")
             and int(atom.GetProp("leaving_atom")) == 1
             and is_covalent
-            and (atom_name not in pdb_pos)
+            and (atom_name_upper not in pdb_pos)
         ):
             continue
 
         # Get PDB coordinates, if any
-        coords = pdb_pos.get(atom_name.upper())
+        coords = pdb_pos.get(atom_name_upper)
         if coords is None:
             atom_is_present = False
             coords = (0, 0, 0)
@@ -598,7 +607,7 @@ def parse_ccd_residue(  # noqa: PLR0915
                 name=atom_name,
                 coords=coords,
                 is_present=atom_is_present,
-                bfactor=bfactor.get(atom_name, 0),
+                bfactor=bfactor.get(atom_name_upper, 0),
             )
         )
         idx_map[i] = atom_idx
@@ -699,7 +708,7 @@ def parse_polymer(  # noqa: C901, PLR0915, PLR0912
 
         # Add residue to parsed list
         if res is not None:
-            auth_idx = res.seqid.num
+            auth_idx = str(res.seqid.num) + str(res.seqid.icode).strip()
             res_idx = res.label_seq - 1  # convert to 0 indexing
         else:
             auth_idx = None
@@ -864,16 +873,18 @@ def parse_connection(
         if (str(res.auth_idx) == res_2_id)
     )
 
-    # Get atom indices
+    # Get atom indices (case-insensitive to handle historical mixed-case vs uppercase CIF names)
+    p1_name = connection.partner1.atom_name.upper()
+    p2_name = connection.partner2.atom_name.upper()
     atom_index_1 = next(
         idx
         for idx, atom in enumerate(res_1.atoms)
-        if atom.name == connection.partner1.atom_name
+        if atom.name.upper() == p1_name
     )
     atom_index_2 = next(
         idx
         for idx, atom in enumerate(res_2.atoms)
-        if atom.name == connection.partner2.atom_name
+        if atom.name.upper() == p2_name
     )
 
     conn = ParsedConnection(
@@ -965,28 +976,13 @@ def mmcif_from_block(  # noqa: C901, PLR0915, PLR0912
     method = get_method(block)
     temperature, ph = get_experiment_conditions(block)
 
-    # We can parse the "_entity_poly_seq" directly from the block.
-    # [[[index_id, mon_id], ...], [[index_id, mon_id], ...], ..]
-    entity_poly_seq_block_idx = block.get_index("_entity_poly_seq.entity_id")
-    eps_loop = block[entity_poly_seq_block_idx].loop
-
-    eps_label_id_idx = eps_loop.tags.index("_entity_poly_seq.num")
-    eps_entity_id_idx = eps_loop.tags.index("_entity_poly_seq.entity_id")
-    eps_mon_id_idx = eps_loop.tags.index("_entity_poly_seq.mon_id")
-
-    entity_poly_seq, curr_seqid_mon = {}, []
-    curr_entity_id = eps_loop[0, eps_entity_id_idx]
-    for i in range(eps_loop.length()):
-        entity_id = eps_loop[i, eps_entity_id_idx]
-        num = eps_loop[i, eps_label_id_idx]
-        mon_id = eps_loop[i, eps_mon_id_idx]
-
-        if entity_id != curr_entity_id:
-            entity_poly_seq[str(curr_entity_id)] = curr_seqid_mon
-            curr_entity_id = entity_id
-            curr_seqid_mon = []
-        curr_seqid_mon.append([int(num), mon_id])
-    entity_poly_seq[str(curr_entity_id)] = curr_seqid_mon
+    # Parse "_entity_poly_seq" directly from the block (supports both loop_ and single-row pair tables).
+    entity_poly_seq = {}
+    eps_table = block.find(
+        ["_entity_poly_seq.entity_id", "_entity_poly_seq.num", "_entity_poly_seq.mon_id"]
+    )
+    for row in eps_table:
+        entity_poly_seq.setdefault(str(row[0]), []).append([int(row[1]), row[2]])
 
     # Load structure object
     structure = gemmi.make_structure_from_block(block)

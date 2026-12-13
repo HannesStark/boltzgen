@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import replace, astuple
 from collections import defaultdict
+import math
 from pathlib import Path
 import random
 import re
@@ -485,6 +486,107 @@ def parse_ccd_residue(
     )
 
 
+def _sample_lengths_for_total_len(
+    segments: list[tuple[int, int, int]],
+    min_target: int,
+    max_target: float,
+) -> list[int]:
+    """Uniformly sample one length per (start, end, mult) segment satisfying total_len."""
+    min_possible = sum(start * mult for start, _, mult in segments)
+    max_possible = sum(end * mult for _, end, mult in segments)
+    lo = max(min_possible, int(min_target))
+    hi = max_possible if math.isinf(max_target) else min(max_possible, int(max_target))
+    if lo > hi:
+        raise ValueError(
+            f"Unsatisfiable total_len constraint: feasible variable-segment range "
+            f"[{min_possible}, {max_possible}] does not intersect required range "
+            f"[{min_target}, {max_target}]."
+        )
+    if not segments:
+        return []
+
+    k = len(segments)
+    prefix_min = [0] * (k + 1)
+    prefix_max = [0] * (k + 1)
+    for i, (start, end, mult) in enumerate(segments):
+        prefix_min[i + 1] = prefix_min[i] + start * mult
+        prefix_max[i + 1] = prefix_max[i] + end * mult
+
+    ways: list[dict[int, int]] = [{} for _ in range(k + 1)]
+    ways[k][0] = 1
+    for i in range(k - 1, -1, -1):
+        start, end, mult = segments[i]
+        pmin, pmax = prefix_min[i], prefix_max[i]
+        next_ways = ways[i + 1]
+        cur_ways: dict[int, int] = {}
+        for rem_sum, count in next_ways.items():
+            x_lo = max(start, math.ceil((lo - pmax - rem_sum) / mult))
+            x_hi = min(end, math.floor((hi - pmin - rem_sum) / mult))
+            for x in range(x_lo, x_hi + 1):
+                s = rem_sum + x * mult
+                cur_ways[s] = cur_ways.get(s, 0) + count
+        ways[i] = cur_ways
+
+    valid_totals = [
+        (total, count)
+        for total, count in ways[0].items()
+        if lo <= total <= hi and count > 0
+    ]
+    if not valid_totals:
+        raise ValueError(
+            f"Unsatisfiable total_len constraint: no integer combination of segment "
+            f"lengths satisfies required range [{min_target}, {max_target}]."
+        )
+
+    def _draw_index(upper: int) -> int:
+        if upper <= 1:
+            return 0
+        if upper < (1 << 62):
+            return int(np.random.randint(0, upper))
+        # Exact arbitrary-precision integer rejection sampling via 30-bit chunks.
+        bits = (upper - 1).bit_length()
+        n_chunks = (bits + 29) // 30
+        top_bits = bits - (n_chunks - 1) * 30
+        top_mask = (1 << top_bits) - 1
+        while True:
+            val = int(np.random.randint(0, 1 << 30)) & top_mask
+            for _ in range(n_chunks - 1):
+                val = (val << 30) | int(np.random.randint(0, 1 << 30))
+            if val < upper:
+                return val
+
+    total_count = sum(c for _, c in valid_totals)
+    pick = _draw_index(total_count)
+    rem = 0
+    for total, count in valid_totals:
+        if pick < count:
+            rem = total
+            break
+        pick -= count
+
+    chosen: list[int] = []
+    for i, (start, end, mult) in enumerate(segments):
+        next_ways = ways[i + 1]
+        min_next = min(next_ways)
+        max_next = max(next_ways)
+        x_lo = max(start, math.ceil((rem - max_next) / mult))
+        x_hi = min(end, math.floor((rem - min_next) / mult))
+        options = [
+            (x, next_ways[rem - x * mult])
+            for x in range(x_lo, x_hi + 1)
+            if (rem - x * mult) in next_ways
+        ]
+        opt_total = sum(c for _, c in options)
+        r = _draw_index(opt_total)
+        for x, c in options:
+            if r < c:
+                chosen.append(x)
+                rem -= x * mult
+                break
+            r -= c
+    return chosen
+
+
 def parse_polymer(
     sequence: list[str],
     raw_sequence: str,
@@ -494,6 +596,9 @@ def parse_polymer(
     cyclic: bool,
     mol_dir: Path,
     symmetric_group: int = 0,
+    sampled_lengths=None,
+    recorded_segments: Optional[list[tuple[int, int, int, int]]] = None,
+    length_mult: int = 1,
 ) -> Optional[ParsedChain]:
     """Process a sequence into a chain object.
 
@@ -543,7 +648,16 @@ def parse_polymer(
                 sampleidx_to_specidx.extend(range(count, count + num))
             elif len(token) == 2:
                 start, end = token
-                num = np.random.randint(start, end + 1)
+                planned = (
+                    None if sampled_lengths is None else next(sampled_lengths, None)
+                )
+                num = (
+                    int(planned)
+                    if planned is not None
+                    else int(np.random.randint(start, end + 1))
+                )
+                if recorded_segments is not None:
+                    recorded_segments.append((start, end, length_mult, num))
                 mapping = list(range(count, count + start))
                 mapping += [count + start - 1] * (num - start)
                 sampleidx_to_specidx.extend(mapping)
@@ -870,7 +984,16 @@ def parse_residue_constraints(
     return constraint_mask
 
 
-def parse_entity(item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto):
+def parse_entity(
+    item,
+    mols,
+    mol_dir,
+    ligand_id,
+    is_msa_custom,
+    is_msa_auto,
+    sampled_lengths=None,
+    recorded_segments: Optional[list[tuple[int, int, int, int]]] = None,
+):
     extra_mols: dict[str, Mol] = {}
     parsed_chains: dict[str, ParsedChain] = {}
     res_bind_type: list[int] = []
@@ -966,6 +1089,8 @@ def parse_entity(item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto):
             symmetric_group = 0
 
         # Parse a polymer
+        ids_spec = item[entity_type]["id"]
+        length_mult = 1 if isinstance(ids_spec, str) else len(ids_spec)
         parsed_chain = parse_polymer(
             sequence=seq,
             raw_sequence=raw_seq,
@@ -975,6 +1100,9 @@ def parse_entity(item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto):
             cyclic=cyclic,
             mol_dir=mol_dir,
             symmetric_group=symmetric_group,
+            sampled_lengths=sampled_lengths,
+            recorded_segments=recorded_segments,
+            length_mult=length_mult,
         )
 
     # Parse a non-polymer
@@ -1027,7 +1155,7 @@ def parse_entity(item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto):
         mol = AllChem.AddHs(mol)
         element_counts = defaultdict(int)
         for i, atom in enumerate(mol.GetAtoms()):
-            symbol = atom.GetSymbol()
+            symbol = atom.GetSymbol().upper()
             element_counts[symbol] += 1
             atom_name = f"{symbol}{element_counts[symbol]}"
             if len(atom_name) > 4:
@@ -1340,10 +1468,12 @@ class YamlDesignParser:
         See examples/design_spec_refactored.yaml for the schema.
         """
 
-        # Check valididty of yaml file
-        for name in ["res_idx", "residue_idx", "residue_index"]:
-            if name in str(schema):
-                raise ValueError(f"Found {name} in yaml. Did you mean 'res_index'?")
+        # Check validity of yaml file
+        for forbidden_key in ["res_idx", "residue_idx", "residue_index"]:
+            if forbidden_key in str(schema):
+                raise ValueError(
+                    f"Found {forbidden_key} in yaml. Did you mean 'res_index'?"
+                )
 
         invalid_keys = set()
 
@@ -1406,17 +1536,35 @@ class YamlDesignParser:
         protein_chains = set()
 
         covalents = []
-        constraints = schema.get("constraints", [[]])
-        if "total_len" in constraints[0]:
-            total_len = constraints[0]["total_len"]
-            if "min" in total_len:
-                min_len = total_len["min"]
-            if "max" in total_len:
-                max_len = total_len["max"]
+        constraints = schema.get("constraints") or []
+        has_total_len = False
+        min_len = 0
+        max_len = float("inf")
+        for constraint in constraints:
+            if isinstance(constraint, dict) and "total_len" in constraint:
+                has_total_len = True
+                total_len = constraint["total_len"]
+                if "min" in total_len:
+                    min_len = max(min_len, total_len["min"])
+                if "max" in total_len:
+                    max_len = min(max_len, total_len["max"])
+        if has_total_len and min_len > max_len:
+            raise ValueError(
+                f"Unsatisfiable total_len constraint: min={min_len} > max={max_len}"
+            )
 
         # Convert parsed chains to tables
-
+        max_total_len_attempts = 10000
+        has_file_entity = any(
+            next(iter(item.keys())).lower() == "file" for item in items_list
+        )
+        attempts = 0
+        planned_lengths = None
         while True:
+            attempts += 1
+            recorded_segments: Optional[list[tuple[int, int, int, int]]] = (
+                [] if (has_total_len and planned_lengths is None) else None
+            )
             # The accumulator has no chains; explicit zero-length entities may
             # still be named fusion targets later in the specification.
             data = replace(
@@ -1472,7 +1620,14 @@ class YamlDesignParser:
                         ligand_id,
                         new_res_aa_constraint_mask,
                     ) = parse_entity(
-                        item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto
+                        item,
+                        mols,
+                        mol_dir,
+                        ligand_id,
+                        is_msa_custom,
+                        is_msa_auto,
+                        sampled_lengths=planned_lengths,
+                        recorded_segments=recorded_segments,
                     )
 
                     extra_mols.update(new_extra_mols)
@@ -1791,11 +1946,48 @@ class YamlDesignParser:
                     for (chain_name, residue_index, atom_name), endpoint in incoming_atom_idx_map.items():
                         final_name = renaming.get(chain_name, chain_name)
                         atom_idx_map[(final_name, residue_index, atom_name)] = endpoint
-            if "total_len" in constraints[0]:
-                if len(res_bind_type) >= min_len and len(res_bind_type) <= max_len:
-                    break
-            if "total_len" not in constraints[0]:
+            if not has_total_len or (
+                len(res_bind_type) >= min_len and len(res_bind_type) <= max_len
+            ):
                 break
+            if attempts >= max_total_len_attempts:
+                raise ValueError(
+                    f"Failed to satisfy total_len constraint [{min_len}, {max_len}] "
+                    f"after {max_total_len_attempts} attempts."
+                )
+            if planned_lengths is not None:
+                # A file entity's random insertion or path draw shifted the total
+                # away from the planned target; clear the plan and resample cleanly.
+                planned_lengths = None
+                continue
+            if recorded_segments is not None:
+                # Sample exact conditionally-feasible polymer lengths via DP so tight
+                # constraints succeed directly. Only fail immediately when no file
+                # entity can contribute unmodeled length variability (e.g. insertions).
+                variable_sum = sum(mult * x for _, _, mult, x in recorded_segments)
+                fixed_len = len(res_bind_type) - variable_sum
+                if recorded_segments or not has_file_entity:
+                    try:
+                        chosen_lengths = _sample_lengths_for_total_len(
+                            [(start, end, mult) for start, end, mult, _ in recorded_segments],
+                            min_target=min_len - fixed_len,
+                            max_target=max_len - fixed_len,
+                        )
+                    except ValueError:
+                        if not has_file_entity:
+                            raise
+                        planned_lengths = None
+                    else:
+                        planned_lengths = iter(chosen_lengths)
+                continue
+
+        atom_idx_map_upper: dict[tuple[str, int, str], Optional[tuple[int, int, int]]] = {}
+        for (c_name, r_idx, a_name), ep in atom_idx_map.items():
+            upper_key = (c_name, r_idx, str(a_name).upper())
+            if upper_key in atom_idx_map_upper:
+                atom_idx_map_upper[upper_key] = None  # ambiguous across case variants
+            else:
+                atom_idx_map_upper[upper_key] = ep
 
         def resolve_atom(selection) -> tuple[int, int, int]:
             """Resolve one input selection to global chain, residue and atom indices."""
@@ -1815,10 +2007,14 @@ class YamlDesignParser:
                     # Expanded variable-length slots share a specification index.
                     # Constraints use the first match, as in minimum-length input.
                     residue_index = int(matches[0])
-                try:
-                    return atom_idx_map[(chain_name, residue_index, atom_name)]
-                except KeyError as error:
-                    raise ValueError(f"Atom selection {selection} does not exist.") from error
+                endpoint = atom_idx_map.get((chain_name, residue_index, atom_name))
+                if endpoint is None:
+                    endpoint = atom_idx_map_upper.get(
+                        (chain_name, residue_index, str(atom_name).upper())
+                    )
+                if endpoint is None:
+                    raise ValueError(f"Atom selection {selection} does not exist.")
+                return endpoint
 
             matches = np.flatnonzero(data.chains["name"] == chain_name)
             if len(matches) != 1:
@@ -1833,6 +2029,10 @@ class YamlDesignParser:
             residue = data.residues[residue_index]
             atoms = data.atoms[residue["atom_idx"] : residue["atom_idx"] + residue["atom_num"]]
             matches = np.flatnonzero(atoms["name"] == atom_name)
+            if len(matches) == 0:
+                matches = np.flatnonzero(
+                    np.char.upper(atoms["name"]) == str(atom_name).upper()
+                )
             if len(matches) != 1:
                 raise ValueError(f"Atom selection {selection} does not exist.")
             return chain_index, residue_index, int(residue["atom_idx"]) + int(matches[0])
@@ -2051,11 +2251,23 @@ class YamlDesignParser:
         proximity_mask = np.ones(num_res)
         if include_proximity is not None:
             proximity_mask = np.zeros(num_res)
+            resolved_centers = np.array(
+                [
+                    bool(r["is_present"])
+                    and int(r["atom_center"]) >= 0
+                    and bool(structure.atoms[r["atom_center"]]["is_present"])
+                    for r in structure.residues
+                ],
+                dtype=bool,
+            )
             coords = np.array(
                 [
                     structure.atoms[r["atom_center"]]["coords"]
+                    if int(r["atom_center"]) >= 0
+                    else np.zeros(3, dtype=np.float32)
                     for r in structure.residues
-                ]
+                ],
+                dtype=np.float64,
             )
 
             for list_element in include_proximity:
@@ -2076,18 +2288,20 @@ class YamlDesignParser:
                 c_start = data_chain["res_idx"].item()
                 c_end = c_start + data_chain["res_num"].item()
 
-                proximity_spec_mask = np.zeros(num_res)
+                proximity_spec_mask = np.zeros(num_res, dtype=bool)
                 if "res_index" not in chain:
-                    proximity_spec_mask[c_start:c_end] = 1
+                    proximity_spec_mask[c_start:c_end] = True
                 else:
                     indices = parse_range(chain["res_index"], c_start, c_end)
-                    proximity_spec_mask[indices] = 1
+                    proximity_spec_mask[indices] = True
 
-                queries = coords[proximity_spec_mask.astype(bool)]
+                valid_queries = proximity_spec_mask & resolved_centers
+                if not np.any(valid_queries):
+                    continue
+                queries = coords[valid_queries]
 
                 distances = cdist(coords, queries)
-                dist_mask = distances < radius
-                dist_mask = dist_mask.sum(-1) > 0
+                dist_mask = (distances < radius).any(axis=-1) & resolved_centers
                 proximity_mask += dist_mask
         include_mask *= proximity_mask
 
@@ -2174,9 +2388,9 @@ class YamlDesignParser:
                     raise ValueError(msg)
                 chain_id = group["id"]
 
-                # Handle the "all" case where all chains are set to be specified
+                # Handle the "all" case where all chains are set to the requested visibility
                 if chain_id == "all":
-                    new_groups = np.ones(num_res)
+                    new_groups = np.full(num_res, group["visibility"])
                     continue
 
                 if chain_id not in structure.chains["name"]:

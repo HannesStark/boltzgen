@@ -126,10 +126,11 @@ class Training(Task):
 
         # slurm
         if self.slurm:
-            self.trainer["devices"] = int(
-                os.environ.get("SLURM_NTASKS_PER_NODE", "auto")
-            )
+            from boltzgen.task.predict.predict import parse_slurm_ntasks_per_node
+
+            self.trainer["devices"] = parse_slurm_ntasks_per_node()
             self.trainer["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
+            devices = self.trainer["devices"]
 
         # Create objects
         data_module = TrainingDataModule(self.data)
@@ -144,7 +145,8 @@ class Training(Task):
             )
 
         # Create checkpoint callback
-        callbacks = self.trainer.get("callbacks", [])
+        trainer_kwargs = dict(self.trainer)
+        callbacks = list(trainer_kwargs.pop("callbacks", None) or [])
         dirpath = f"{self.output}/{self.name}"
         os.makedirs(dirpath, exist_ok=True)
 
@@ -156,13 +158,17 @@ class Training(Task):
                 print(
                     "Configuring ModelCheckpoint for SLURM to directory: ", str(dirpath)
                 )
-            mc = ModelCheckpoint(
+            mc_kwargs = dict(
                 monitor="val/lddt",
                 save_top_k=self.save_top_k,
                 save_last=True,
                 mode=self.metric_mode,
-                every_n_epochs=1,
             )
+            if self.save_every_n_train_steps is not None:
+                mc_kwargs["every_n_train_steps"] = self.save_every_n_train_steps
+            else:
+                mc_kwargs["every_n_epochs"] = 1
+            mc = ModelCheckpoint(**mc_kwargs)
             callbacks.append(mc)
 
         # Create wandb logger
@@ -216,7 +222,7 @@ class Training(Task):
             logger=loggers,
             enable_checkpointing=not self.disable_checkpoint,
             reload_dataloaders_every_n_epochs=1,
-            **self.trainer,
+            **trainer_kwargs,
         )
 
         # Run training

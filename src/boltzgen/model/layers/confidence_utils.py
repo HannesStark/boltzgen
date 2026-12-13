@@ -68,11 +68,25 @@ def compute_frame_pred(
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
             else:
                 if resolved_mask is None:
-                    resolved_mask = feats["atom_resolved_mask"]
-                resolved_pair = 1 - (
-                    resolved_mask[i][mask_chain_atom.bool()][None, :]
-                    * resolved_mask[i][mask_chain_atom.bool()][:, None]
-                ).to(torch.float32)
+                    resolved_mask_i = feats["atom_resolved_mask"][i][
+                        mask_chain_atom.bool()
+                    ]
+                    resolved_pair = 1 - (
+                        resolved_mask_i[None, None, :] * resolved_mask_i[None, :, None]
+                    ).to(torch.float32)
+                elif resolved_mask.shape[0] == B:
+                    resolved_bm = resolved_mask.reshape(
+                        B // multiplicity, multiplicity, -1
+                    )
+                    resolved_mask_i = resolved_bm[i][:, mask_chain_atom.bool()]
+                    resolved_pair = 1 - (
+                        resolved_mask_i[:, None, :] * resolved_mask_i[:, :, None]
+                    ).to(torch.float32)
+                else:
+                    resolved_mask_i = resolved_mask[i][mask_chain_atom.bool()]
+                    resolved_pair = 1 - (
+                        resolved_mask_i[None, None, :] * resolved_mask_i[None, :, None]
+                    ).to(torch.float32)
                 resolved_pair[resolved_pair == 1] = torch.inf
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
             frames = (

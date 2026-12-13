@@ -38,6 +38,10 @@ class AlphaFoldLRScheduler(torch.optim.lr_scheduler._LRScheduler):
             msg = "warmup_no_steps must not exceed start_decay_after_n_steps"
             raise ValueError(msg)
 
+        if decay_every_n_steps <= 0:
+            msg = "decay_every_n_steps must be positive"
+            raise ValueError(msg)
+
         self.optimizer = optimizer
         self.last_epoch = last_epoch
         self.verbose = verbose
@@ -67,11 +71,13 @@ class AlphaFoldLRScheduler(torch.optim.lr_scheduler._LRScheduler):
 
         step_no = self.last_epoch
 
-        if step_no <= self.warmup_no_steps:
-            lr = self.base_lr + (step_no / self.warmup_no_steps) * self.max_lr
+        if self.warmup_no_steps > 0 and step_no <= self.warmup_no_steps:
+            lr = self.base_lr + (step_no / self.warmup_no_steps) * (
+                self.max_lr - self.base_lr
+            )
         elif step_no > self.start_decay_after_n_steps:
             steps_since_decay = step_no - self.start_decay_after_n_steps
-            exp = (steps_since_decay // self.decay_every_n_steps) + 1
+            exp = 1 + (steps_since_decay - 1) // self.decay_every_n_steps
             lr = self.max_lr * (self.decay_factor**exp)
         else:  # plateau
             lr = self.max_lr

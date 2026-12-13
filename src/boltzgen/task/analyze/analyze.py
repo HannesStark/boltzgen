@@ -1,5 +1,6 @@
 import os
 import pickle
+import tempfile
 from tempfile import TemporaryDirectory
 
 from boltzgen.utils.quiet import quiet_startup
@@ -324,33 +325,36 @@ class Analyze(Task):
 
         # Collect sample IDs for data_*.npz and metrics_*.npz
         data_ids = {
-            f.stem.replace("data_", "") for f in self.metrics_dir.glob("data_*.npz")
+            f.stem.removeprefix("data_") for f in self.metrics_dir.glob("data_*.npz")
         }
         metrics_ids = {
-            f.stem.replace("metrics_", "")
+            f.stem.removeprefix("metrics_")
             for f in self.metrics_dir.glob("metrics_*.npz")
         }
         sample_ids = sorted(data_ids & metrics_ids)
-        assert len(sample_ids) > 0
+        if not sample_ids:
+            raise RuntimeError(
+                f"No matching data_*.npz and metrics_*.npz pairs found in {self.metrics_dir}"
+            )
 
         all_metrics, all_data = [], []
         for sample_id in tqdm(
             sample_ids, desc=f"Loading saved metrics from disk. 1% of total"
         ):
-            data = np.load(
+            with np.load(
                 self.metrics_dir / f"data_{sample_id}.npz", allow_pickle=True
-            )
-            metrics = np.load(
+            ) as data_npz:
+                data = {
+                    k: v.item() if v.shape == () else torch.tensor(v)
+                    for k, v in data_npz.items()
+                }
+            with np.load(
                 self.metrics_dir / f"metrics_{sample_id}.npz", allow_pickle=True
-            )
-            data = {
-                k: v.item() if v.shape == () else torch.tensor(v)
-                for k, v in data.items()
-            }
-            metrics = {
-                k: v.item() if v.shape == () else torch.tensor(v)
-                for k, v in metrics.items()
-            }
+            ) as metrics_npz:
+                metrics = {
+                    k: v.item() if v.shape == () else torch.tensor(v)
+                    for k, v in metrics_npz.items()
+                }
             all_metrics.append(metrics)
             all_data.append(data)
         df = pd.DataFrame(all_metrics)
@@ -464,7 +468,7 @@ class Analyze(Task):
                 avg_metrics["num_cluster_07_seqidentity"] = len(
                     np.unique(df["cluster_07_seqidentity"].to_numpy())
                 )
-            if "num_clusters_05_tmscore" in df.columns:
+            if "clusters_05_tmscore" in df.columns:
                 avg_metrics["num_clusters_05_tmscore"] = len(
                     np.unique(df["clusters_05_tmscore"].to_numpy())
                 )
@@ -596,11 +600,12 @@ class Analyze(Task):
             feat = self.data.predict_set.get_sample(
                 design_dir=design_dir, sample_id=sample_id
             )
-        path = feat["path"]
-        if feat["exception"]:
+        if feat.get("exception"):
+            path = feat.get("path", sample_id)
             msg = f"Failed obtaining valid features for {path} due to feat['exception']. Skipping."
             print(msg)
             return None
+        path = feat["path"]
 
         # Protein sequence metrics exclude padding and designed nonprotein tokens.
         res_type_argmax = torch.argmax(feat["res_type"], dim=-1)
@@ -654,7 +659,8 @@ class Analyze(Task):
             if result.get("scoring_mode") == "redesign":
                 metrics["esmfold2_score_metric"] = result["score_metric"]
 
-        target_id = re.search(rf"{self.data.cfg.target_id_regex}", sample_id).group(1)
+        target_match = re.search(rf"{self.data.cfg.target_id_regex}", sample_id)
+        target_id = target_match.group(1) if target_match is not None else sample_id
 
         # Get masks
         design_mask = feat["design_mask"].bool()
@@ -916,23 +922,51 @@ class Analyze(Task):
                     (min_bindsite_design_distances < threshold).float().mean().item()
                 )
 
-        # Count free Cysteines
+        # Count free Cysteines (considering both designed and fixed resolved CYS partners)
         if self.free_cys:
-            cysteine_mask = (
-                torch.argmax(feat["res_type"], dim=-1)
-                == const.token_ids["CYS"] & feat["design_mask"]
+            all_cys_mask = (
+                torch.argmax(feat["res_type"], dim=-1) == const.token_ids["CYS"]
             )
-            cysteine_sulfur_indices = (
-                torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)[cysteine_mask]
-                + const.ref_atoms["CYS"].index("SG")
-                - const.ref_atoms["CYS"].index("CA")
-            )
-            cysteine_coords = feat["coords"][0][cysteine_sulfur_indices]
-            free_cysteines = 0
-            dist = torch.cdist(cysteine_coords, cysteine_coords)
-            for i in range(dist.shape[0]):
-                if dist[i, torch.argsort(dist[i])[1]] > 4.0:
-                    free_cysteines += 1
+            design_cys_mask = all_cys_mask & feat["design_mask"].bool()
+            n_design_cys = int(design_cys_mask.sum().item())
+            if n_design_cys == 0:
+                free_cysteines = 0
+            else:
+                sg_offset = (
+                    const.ref_atoms["CYS"].index("SG")
+                    - const.ref_atoms["CYS"].index("CA")
+                )
+                rep_atoms = torch.argmax(feat["token_to_rep_atom"].int(), dim=-1)
+                n_atoms = feat["coords"].shape[1]
+                atom_resolved = feat["atom_resolved_mask"].bool()
+                all_cys_token_idx = torch.where(all_cys_mask)[0]
+                all_sg_idx = rep_atoms[all_cys_token_idx] + sg_offset
+                valid_all = (all_sg_idx >= 0) & (all_sg_idx < n_atoms)
+                valid_all_resolved = torch.zeros_like(valid_all)
+                if valid_all.any():
+                    valid_all_resolved[valid_all] = atom_resolved[all_sg_idx[valid_all]]
+                partner_token_idx = all_cys_token_idx[valid_all_resolved]
+                partner_coords = feat["coords"][0][all_sg_idx[valid_all_resolved]]
+
+                design_cys_token_idx = torch.where(design_cys_mask)[0]
+                design_sg_idx = rep_atoms[design_cys_token_idx] + sg_offset
+                free_cysteines = 0
+                for tok_id, sg_id in zip(
+                    design_cys_token_idx.tolist(), design_sg_idx.tolist()
+                ):
+                    if not (0 <= sg_id < n_atoms and bool(atom_resolved[sg_id].item())):
+                        # Unresolved designed CYS SG cannot be verified as disulfide-bonded.
+                        free_cysteines += 1
+                        continue
+                    other_mask = partner_token_idx != tok_id
+                    if not other_mask.any():
+                        free_cysteines += 1
+                        continue
+                    d_other = torch.linalg.norm(
+                        partner_coords[other_mask] - feat["coords"][0][sg_id], dim=-1
+                    )
+                    if float(d_other.min().item()) > 4.0:
+                        free_cysteines += 1
             metrics["free_cysteines"] = free_cysteines
 
         # Quality of Cysteine-Cysteine bonds
@@ -977,113 +1011,121 @@ class Analyze(Task):
                     print(f"Folded path does not exist. Skipping: {folded_path}")
                     return None
 
-                folded = np.load(
-                    self.design_dir / const.folding_design_dirname / f"{feat['id']}.npz"
-                )
-                feat_design = {
-                    k: torch.from_numpy(folded[k]).squeeze(0)
-                    for k in [
-                        "input_coords",
-                        "res_type",
-                        "token_index",
-                        "atom_resolved_mask",
-                        "atom_to_token",
-                        "mol_type",
-                        "backbone_mask",
-                    ]
-                }
-                feat_design["design_mask"] = torch.ones_like(
-                    feat_design["token_index"]
-                ).bool()
-                feat_design["chain_design_mask"] = torch.ones_like(
-                    feat_design["token_index"]
-                ).bool()
-                # Use the same features as refolded, just need to change the coordinates back to the original designed coordinates
-                feat_design["coords"] = feat_design["input_coords"]
-                if (
-                    not len(folded["res_type"].squeeze())
-                    == len(feat_design["res_type"])
-                    or not (
-                        folded["res_type"].squeeze() == feat_design["res_type"]
-                    ).all()
-                ):
-                    msg = f"Skipping {path}. The sequences for which the refolding was run are not the same as the sequences in the design_dir. Maybe the designs in the design_dir were overwritten. Or maybe two processes are operating on the same design_dir."
-                    print(msg)
-                    return None
-
-                # Compute all-atom folding metrics when refolding only the designed part (this does not make sense when using inverse folded structures)
-                if self.allatom_fold_metrics:
-                    fold_metrics = get_fold_metrics(
-                        feat_design,
-                        folded,
-                        compute_lddts=self.compute_lddts,
-                    )
-                    fold_metrics = {
-                        f"designfolding-{k}": v for k, v in fold_metrics.items()
+                with np.load(folded_path) as folded:
+                    feat_design = {
+                        k: torch.from_numpy(folded[k]).squeeze(0)
+                        for k in [
+                            "input_coords",
+                            "res_type",
+                            "token_index",
+                            "atom_resolved_mask",
+                            "atom_to_token",
+                            "mol_type",
+                            "backbone_mask",
+                        ]
                     }
-                    metrics.update(fold_metrics)
-
-                # Compute backbone folding metrics when refolding only the designed part
-                if self.backbone_fold_metrics:
-                    feat_bb = dict(feat_design)
-                    feat_bb["atom_resolved_mask"] = feat_bb["atom_resolved_mask"].to(
-                        bool
-                    ) & feat_bb["backbone_mask"].to(bool)
-                    fold_metrics_bb = get_fold_metrics(
-                        feat_bb,
-                        folded,
-                        compute_lddts=self.compute_lddts,
-                        prefix="bb_",
+                    feat_design["design_mask"] = torch.ones_like(
+                        feat_design["token_index"]
+                    ).bool()
+                    feat_design["chain_design_mask"] = torch.ones_like(
+                        feat_design["token_index"]
+                    ).bool()
+                    # Use the same features as refolded, just need to change the coordinates back to the original designed coordinates
+                    feat_design["coords"] = feat_design["input_coords"]
+                    expected_design_res_type = feat["res_type"][
+                        feat["chain_design_mask"].bool()
+                    ].numpy()
+                    folded_design_raw = folded["res_type"]
+                    folded_design_res_type = (
+                        folded_design_raw[0]
+                        if folded_design_raw.ndim == 3 and folded_design_raw.shape[0] == 1
+                        else folded_design_raw
                     )
-                    fold_metrics_bb = {
-                        f"designfolding-{k}": v for k, v in fold_metrics_bb.items()
-                    }
-                    metrics.update(fold_metrics_bb)
+                    if (
+                        len(folded_design_res_type) != len(expected_design_res_type)
+                        or not (folded_design_res_type == expected_design_res_type).all()
+                    ):
+                        msg = f"Skipping {path}. The sequences for which the refolding was run are not the same as the sequences in the design_dir. Maybe the designs in the design_dir were overwritten. Or maybe two processes are operating on the same design_dir."
+                        print(msg)
+                        return None
+
+                    # Compute all-atom folding metrics when refolding only the designed part (this does not make sense when using inverse folded structures)
+                    if self.allatom_fold_metrics:
+                        fold_metrics = get_fold_metrics(
+                            feat_design,
+                            folded,
+                            compute_lddts=self.compute_lddts,
+                        )
+                        fold_metrics = {
+                            f"designfolding-{k}": v for k, v in fold_metrics.items()
+                        }
+                        metrics.update(fold_metrics)
+
+                    # Compute backbone folding metrics when refolding only the designed part
+                    if self.backbone_fold_metrics:
+                        feat_bb = dict(feat_design)
+                        feat_bb["atom_resolved_mask"] = feat_bb[
+                            "atom_resolved_mask"
+                        ].to(bool) & feat_bb["backbone_mask"].to(bool)
+                        fold_metrics_bb = get_fold_metrics(
+                            feat_bb,
+                            folded,
+                            compute_lddts=self.compute_lddts,
+                            prefix="bb_",
+                        )
+                        fold_metrics_bb = {
+                            f"designfolding-{k}": v for k, v in fold_metrics_bb.items()
+                        }
+                        metrics.update(fold_metrics_bb)
 
             folded_path = self.design_dir / const.folding_dirname / f"{feat['id']}.npz"
             if not folded_path.exists():
                 print(f"Folded path does not exist. Skipping: {folded_path}")
                 return None
-            folded = np.load(
-                self.design_dir / const.folding_dirname / f"{feat['id']}.npz"
-            )
-            if (
-                not len(folded["res_type"].squeeze()) == len(feat["res_type"])
-                or not (folded["res_type"].squeeze() == feat["res_type"].numpy()).all()
-            ):
-                msg = f"Skipping {path}. The sequences for which the refolding was run are not the same as the sequences in the design_dir. Maybe the designs in the design_dir were overwritten. Or maybe two processes are operating on the same design_dir."
-                print(msg)
-                return None
-
-            # Compute allatom folding metrics when refolding the whole complex (this does not make sense when the design_dir contains inverse folded structures).
-            if self.allatom_fold_metrics:
-                fold_metrics = get_fold_metrics(
-                    feat,
-                    folded,
-                    compute_lddts=self.compute_lddts,
+            with np.load(folded_path) as folded:
+                folded_raw = folded["res_type"]
+                folded_res_type = (
+                    folded_raw[0]
+                    if folded_raw.ndim == 3 and folded_raw.shape[0] == 1
+                    else folded_raw
                 )
-                metrics.update(fold_metrics)
+                if (
+                    len(folded_res_type) != len(feat["res_type"])
+                    or not (folded_res_type == feat["res_type"].numpy()).all()
+                ):
+                    msg = f"Skipping {path}. The sequences for which the refolding was run are not the same as the sequences in the design_dir. Maybe the designs in the design_dir were overwritten. Or maybe two processes are operating on the same design_dir."
+                    print(msg)
+                    return None
 
-            # Compute backbone folding metrics when refolding the whole complex
-            if self.backbone_fold_metrics:
-                feat_bb = dict(feat)
-                feat_bb["atom_resolved_mask"] = feat_bb["atom_resolved_mask"].to(
-                    bool
-                ) & feat_bb["backbone_mask"].to(bool)
-                fold_metrics_bb = get_fold_metrics(
-                    feat_bb, folded, compute_lddts=self.compute_lddts, prefix="bb_"
-                )
-                fold_metrics_bb = {f"{k}": v for k, v in fold_metrics_bb.items()}
-                metrics.update(fold_metrics_bb)
+                # Compute allatom folding metrics when refolding the whole complex (this does not make sense when the design_dir contains inverse folded structures).
+                if self.allatom_fold_metrics:
+                    fold_metrics = get_fold_metrics(
+                        feat,
+                        folded,
+                        compute_lddts=self.compute_lddts,
+                    )
+                    metrics.update(fold_metrics)
 
-            # Construct features for refolded complex
-            feat_out = {}
-            for k in feat.keys():
-                if k == "coords":
-                    best_sample = get_best_folding_sample(folded)
-                    feat_out[k] = torch.from_numpy(best_sample["coords"])
-                else:
-                    feat_out[k] = feat[k]
+                # Compute backbone folding metrics when refolding the whole complex
+                if self.backbone_fold_metrics:
+                    feat_bb = dict(feat)
+                    feat_bb["atom_resolved_mask"] = feat_bb["atom_resolved_mask"].to(
+                        bool
+                    ) & feat_bb["backbone_mask"].to(bool)
+                    fold_metrics_bb = get_fold_metrics(
+                        feat_bb, folded, compute_lddts=self.compute_lddts, prefix="bb_"
+                    )
+                    fold_metrics_bb = {f"{k}": v for k, v in fold_metrics_bb.items()}
+                    metrics.update(fold_metrics_bb)
+
+                # Construct features for refolded complex
+                feat_out = {}
+                for k in feat.keys():
+                    if k == "coords":
+                        best_sample = get_best_folding_sample(folded)
+                        feat_out[k] = torch.from_numpy(best_sample["coords"])
+                    else:
+                        feat_out[k] = feat[k]
             refold_atom_target_resolved_mask = (
                 (
                     feat_out["atom_to_token"].float()
@@ -1203,13 +1245,10 @@ class Analyze(Task):
                 print(f"Affinity path does not exist. Skipping: {affinity_path}")
                 return None
 
-            affinity = np.load(
-                self.design_dir / const.affinity_dirname / f"{feat['id']}.npz"
-            )
-
-            for key in const.eval_keys_affinity:
-                if key in affinity:
-                    metrics[key] = affinity[key].item()
+            with np.load(affinity_path) as affinity:
+                for key in const.eval_keys_affinity:
+                    if key in affinity:
+                        metrics[key] = affinity[key].item()
 
             if "affinity_probability_binary1" in metrics:
                 metrics["affinity_probability_binary1>50"] = (
@@ -1237,9 +1276,40 @@ class Analyze(Task):
         }
         data_path = self.metrics_dir / f"data_{sample_id}.npz"
         metrics_path = self.metrics_dir / f"metrics_{sample_id}.npz"
-        np.savez_compressed(metrics_path, **metrics)
-        np.savez_compressed(data_path, **data)
+        self._atomic_savez_compressed(metrics_path, **metrics)
+        self._atomic_savez_compressed(data_path, **data)
         return sample_id
+
+    @staticmethod
+    def _default_file_mode() -> Optional[int]:
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+                for line in status_file:
+                    if line.startswith("Umask:"):
+                        return 0o666 & ~int(line.split(":", 1)[1].strip(), 8)
+        except OSError:
+            pass
+        # Never widen permissions past an unknown process umask; keep mkstemp's 0o600.
+        return None
+
+    @classmethod
+    def _atomic_savez_compressed(cls, dest: Path, **arrays) -> None:
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=dest.parent, prefix=f".{dest.stem}.", suffix=".tmp.npz"
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                np.savez_compressed(handle, **arrays)
+            mode = cls._default_file_mode()
+            if mode is not None:
+                os.chmod(tmp_name, mode)
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def compute_diversity(self, all_data, all_metrics):
         avg_metrics = {}
@@ -1311,7 +1381,7 @@ class Analyze(Task):
                 metrics_filtered = [
                     m
                     for ca, m in zip(ca_list, input_metrics[target_id])
-                    if len(ca[0]) >= 3
+                    if len(ca) >= 3
                 ]
                 count = len(ca_filtered)
                 scores = vendi_scores(
