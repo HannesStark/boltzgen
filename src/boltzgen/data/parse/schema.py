@@ -1027,7 +1027,7 @@ def parse_entity(item, mols, mol_dir, ligand_id, is_msa_custom, is_msa_auto):
         mol = AllChem.AddHs(mol)
         element_counts = defaultdict(int)
         for i, atom in enumerate(mol.GetAtoms()):
-            symbol = atom.GetSymbol()
+            symbol = atom.GetSymbol().upper()
             element_counts[symbol] += 1
             atom_name = f"{symbol}{element_counts[symbol]}"
             if len(atom_name) > 4:
@@ -1340,10 +1340,12 @@ class YamlDesignParser:
         See examples/design_spec_refactored.yaml for the schema.
         """
 
-        # Check valididty of yaml file
-        for name in ["res_idx", "residue_idx", "residue_index"]:
-            if name in str(schema):
-                raise ValueError(f"Found {name} in yaml. Did you mean 'res_index'?")
+        # Check validity of yaml file
+        for forbidden_key in ["res_idx", "residue_idx", "residue_index"]:
+            if forbidden_key in str(schema):
+                raise ValueError(
+                    f"Found {forbidden_key} in yaml. Did you mean 'res_index'?"
+                )
 
         invalid_keys = set()
 
@@ -1406,17 +1408,28 @@ class YamlDesignParser:
         protein_chains = set()
 
         covalents = []
-        constraints = schema.get("constraints", [[]])
-        if "total_len" in constraints[0]:
-            total_len = constraints[0]["total_len"]
-            if "min" in total_len:
-                min_len = total_len["min"]
-            if "max" in total_len:
-                max_len = total_len["max"]
+        constraints = schema.get("constraints") or []
+        has_total_len = False
+        min_len = 0
+        max_len = float("inf")
+        for constraint in constraints:
+            if isinstance(constraint, dict) and "total_len" in constraint:
+                has_total_len = True
+                total_len = constraint["total_len"]
+                if "min" in total_len:
+                    min_len = max(min_len, total_len["min"])
+                if "max" in total_len:
+                    max_len = min(max_len, total_len["max"])
+        if has_total_len and min_len > max_len:
+            raise ValueError(
+                f"Unsatisfiable total_len constraint: min={min_len} > max={max_len}"
+            )
 
         # Convert parsed chains to tables
-
+        max_total_len_attempts = 10000
+        attempts = 0
         while True:
+            attempts += 1
             # The accumulator has no chains; explicit zero-length entities may
             # still be named fusion targets later in the specification.
             data = replace(
@@ -1791,11 +1804,15 @@ class YamlDesignParser:
                     for (chain_name, residue_index, atom_name), endpoint in incoming_atom_idx_map.items():
                         final_name = renaming.get(chain_name, chain_name)
                         atom_idx_map[(final_name, residue_index, atom_name)] = endpoint
-            if "total_len" in constraints[0]:
-                if len(res_bind_type) >= min_len and len(res_bind_type) <= max_len:
-                    break
-            if "total_len" not in constraints[0]:
+            if not has_total_len or (
+                len(res_bind_type) >= min_len and len(res_bind_type) <= max_len
+            ):
                 break
+            if attempts >= max_total_len_attempts:
+                raise ValueError(
+                    f"Failed to satisfy total_len constraint [{min_len}, {max_len}] "
+                    f"after {max_total_len_attempts} attempts."
+                )
 
         def resolve_atom(selection) -> tuple[int, int, int]:
             """Resolve one input selection to global chain, residue and atom indices."""
@@ -2051,11 +2068,23 @@ class YamlDesignParser:
         proximity_mask = np.ones(num_res)
         if include_proximity is not None:
             proximity_mask = np.zeros(num_res)
+            resolved_centers = np.array(
+                [
+                    bool(r["is_present"])
+                    and int(r["atom_center"]) >= 0
+                    and bool(structure.atoms[r["atom_center"]]["is_present"])
+                    for r in structure.residues
+                ],
+                dtype=bool,
+            )
             coords = np.array(
                 [
                     structure.atoms[r["atom_center"]]["coords"]
+                    if int(r["atom_center"]) >= 0
+                    else np.zeros(3, dtype=np.float32)
                     for r in structure.residues
-                ]
+                ],
+                dtype=np.float64,
             )
 
             for list_element in include_proximity:
@@ -2076,18 +2105,20 @@ class YamlDesignParser:
                 c_start = data_chain["res_idx"].item()
                 c_end = c_start + data_chain["res_num"].item()
 
-                proximity_spec_mask = np.zeros(num_res)
+                proximity_spec_mask = np.zeros(num_res, dtype=bool)
                 if "res_index" not in chain:
-                    proximity_spec_mask[c_start:c_end] = 1
+                    proximity_spec_mask[c_start:c_end] = True
                 else:
                     indices = parse_range(chain["res_index"], c_start, c_end)
-                    proximity_spec_mask[indices] = 1
+                    proximity_spec_mask[indices] = True
 
-                queries = coords[proximity_spec_mask.astype(bool)]
+                valid_queries = proximity_spec_mask & resolved_centers
+                if not np.any(valid_queries):
+                    continue
+                queries = coords[valid_queries]
 
                 distances = cdist(coords, queries)
-                dist_mask = distances < radius
-                dist_mask = dist_mask.sum(-1) > 0
+                dist_mask = (distances < radius).any(axis=-1) & resolved_centers
                 proximity_mask += dist_mask
         include_mask *= proximity_mask
 
@@ -2174,9 +2205,9 @@ class YamlDesignParser:
                     raise ValueError(msg)
                 chain_id = group["id"]
 
-                # Handle the "all" case where all chains are set to be specified
+                # Handle the "all" case where all chains are set to the requested visibility
                 if chain_id == "all":
-                    new_groups = np.ones(num_res)
+                    new_groups = np.full(num_res, group["visibility"])
                     continue
 
                 if chain_id not in structure.chains["name"]:

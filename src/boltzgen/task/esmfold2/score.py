@@ -295,16 +295,35 @@ class ESMFold2Score(Task):
                 pending_requests.append((request_path, pending_path, request))
 
             try:
-                for index in range(min(self.devices, len(pending_requests))):
+                visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+                visible_tokens = (
+                    [t.strip() for t in visible_raw.split(",") if t.strip()]
+                    if visible_raw is not None
+                    else None
+                )
+                max_workers = min(self.devices, len(pending_requests))
+                if visible_tokens:
+                    max_workers = min(max_workers, len(visible_tokens))
+                for index in range(max_workers):
                     manifest = staging_dir / f"worker_{index}.json"
                     worker_requests = [
                         str(pending_path)
-                        for _, pending_path, _ in pending_requests[index :: self.devices]
+                        for _, pending_path, _ in pending_requests[index::max_workers]
                     ]
                     manifest.write_text(json.dumps(worker_requests))
+                    worker_env = os.environ.copy()
+                    if visible_tokens:
+                        worker_env["CUDA_VISIBLE_DEVICES"] = visible_tokens[index]
+                        worker_device = "cuda:0"
+                    elif max_workers > 1:
+                        worker_env["CUDA_VISIBLE_DEVICES"] = str(index)
+                        worker_device = "cuda:0"
+                    else:
+                        worker_device = f"cuda:{index}"
                     workers.append(
                         subprocess.Popen(
-                            worker_command(python, manifest, f"cuda:{index}"),
+                            worker_command(python, manifest, worker_device),
+                            env=worker_env,
                         )
                     )
                 codes = [worker.wait() for worker in workers]

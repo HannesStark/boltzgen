@@ -52,14 +52,20 @@ def factored_lddt_loss(
 
         ligand_mask = (atom_type == const.chain_type_ids["NONPOLYMER"]).float()
         if exclude_ions:
-            ions = (torch.sum(same_chain_mask * pair_mask, dim=-1) == 1).float()
+            # Diagonal of pair_mask is zeroed above, so single-atom ions have 0
+            # same-chain off-diagonal partners (whereas 2-atom ligands have 1).
+            ions = (torch.sum(same_chain_mask * pair_mask, dim=-1) == 0).float()
             ligand_mask = ligand_mask * (1 - ions)
 
     dna_mask = (atom_type == const.chain_type_ids["DNA"]).float()
     rna_mask = (atom_type == const.chain_type_ids["RNA"]).float()
-    design_mask = torch.bmm(
-        feats["atom_to_token"].float(), feats["design_mask"].float().unsqueeze(-1)
-    ).squeeze(-1)
+    design_mask = (
+        torch.bmm(
+            feats["atom_to_token"].float(), feats["design_mask"].float().unsqueeze(-1)
+        )
+        .squeeze(-1)
+        .repeat_interleave(multiplicity, 0)
+    )
     protein_mask = (atom_type == const.chain_type_ids["PROTEIN"]).float()
     protein_mask = protein_mask * (1 - design_mask)
 
@@ -1648,15 +1654,16 @@ def weighted_minimum_rmsd(
     if not protein_lig_rmsd:
         return rmsd, best_rmsd
 
-    # designed and target mask
+    # designed and target mask (repeat across both multiplicity and ensemble K)
+    total_repeats = multiplicity * K
     design_mask = torch.bmm(
         feats["atom_to_token"].float(), feats["design_mask"].float().unsqueeze(-1)
     ).squeeze(-1)
-    design_mask = design_mask.repeat_interleave(multiplicity, 0)
+    design_mask = design_mask.repeat_interleave(total_repeats, 0)
     design_chain_mask = torch.bmm(
         feats["atom_to_token"].float(), feats["chain_design_mask"].float().unsqueeze(-1)
     ).squeeze(-1)
-    design_chain_mask = design_chain_mask.repeat_interleave(multiplicity, 0)
+    design_chain_mask = design_chain_mask.repeat_interleave(total_repeats, 0)
     target_mask = 1.0 - design_chain_mask
 
     try:
@@ -1719,8 +1726,8 @@ def weighted_minimum_rmsd(
                     atom_coords,
                     pred_atom_coords,
                     atom_mask,
+                    align_weights,
                     target_mask,
-                    atom_mask,
                     multiplicity,
                     rmsd_mask=design_mask,
                 )

@@ -341,7 +341,7 @@ class ConfidenceHeads(nn.Module):
         multiplicity=1,
     ):
         if self.use_separate_heads:
-            asym_id_token = feats["asym_id"]
+            asym_id_token = feats["asym_id"].repeat_interleave(multiplicity, 0)
             is_same_chain = asym_id_token.unsqueeze(-1) == asym_id_token.unsqueeze(-2)
             is_different_chain = ~is_same_chain
 
@@ -562,8 +562,8 @@ class ConfidenceHeads(nn.Module):
         ) / (protein_ligand_interface_pair_mask.sum(dim=(1, 2)) + 1e-5)
         # finish
         token_pair_mask = token_pad_pair_mask * prob_contact
-        complex_pde = (pde * token_pair_mask).sum(dim=(1, 2)) / token_pair_mask.sum(
-            dim=(1, 2)
+        complex_pde = (pde * token_pair_mask).sum(dim=(1, 2)) / (
+            token_pair_mask.sum(dim=(1, 2)) + 1e-5
         )
         asym_id = feats["asym_id"].repeat_interleave(multiplicity, 0)
         token_interface_pair_mask = token_pair_mask * (
@@ -601,13 +601,16 @@ class ConfidenceHeads(nn.Module):
             is_design_token[:, :, None] * is_target_token[:, None, :]
             + is_target_token[:, :, None] * is_design_token[:, None, :]
         )
-        interaction_pae = (pae * target_design_inter_mask).sum(dim=(1, 2)) / (
+        design_to_target_pae = (pae * target_design_inter_mask).sum(dim=(1, 2)) / (
             target_design_inter_mask.sum(dim=(1, 2)) + 1e-5
         )
         min_design_to_target_pae = torch.amin(
             pae + (1 - target_design_inter_mask) * 100000, dim=(1, 2)
         )
 
+        nan_pae = torch.full(
+            (pae.shape[0],), torch.nan, device=pae.device, dtype=pae.dtype
+        )
         out_dict = dict(
             pde_logits=pde_logits,
             plddt_logits=plddt_logits,
@@ -619,12 +622,13 @@ class ConfidenceHeads(nn.Module):
             complex_pde=complex_pde,
             complex_ipde=complex_ipde,
             interaction_pae=interaction_pae,
+            design_to_target_pae=design_to_target_pae,
             min_design_to_target_pae=min_design_to_target_pae
             if has_design
-            else torch.full(
-                (pae.shape[0],), torch.nan, device=pae.device, dtype=pae.dtype
-            ),
-            min_interaction_pae=min_interaction_pae,
+            else nan_pae,
+            min_interaction_pae=min_interaction_pae
+            if has_design
+            else nan_pae.clone(),
         )
 
         # weighted
@@ -682,7 +686,7 @@ class ConfidenceHeads(nn.Module):
             out_dict["iptm"] = torch.zeros_like(complex_plddt)
             out_dict["ligand_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["protein_iptm"] = torch.zeros_like(complex_plddt)
-            out_dict["pair_chains_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["pair_chains_iptm"] = {}
             out_dict["design_to_target_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_residue_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_iptm"] = torch.zeros_like(complex_plddt)
@@ -692,14 +696,14 @@ class ConfidenceHeads(nn.Module):
             out_dict["design_ipsae_min"] = torch.zeros_like(complex_plddt)
             out_dict["design_to_target_ipsae"] = torch.zeros_like(complex_plddt)
             out_dict["target_to_design_ipsae"] = torch.zeros_like(complex_plddt)
-            out_dict["chain_pair_ipsae"] = torch.zeros_like(complex_plddt)
+            out_dict["chain_pair_ipsae"] = {}
         except Exception as e:
             print(f"Error in compute_ptms: {e}")
             out_dict["ptm"] = torch.zeros_like(complex_plddt)
             out_dict["iptm"] = torch.zeros_like(complex_plddt)
             out_dict["ligand_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["protein_iptm"] = torch.zeros_like(complex_plddt)
-            out_dict["pair_chains_iptm"] = torch.zeros_like(complex_plddt)
+            out_dict["pair_chains_iptm"] = {}
             out_dict["design_to_target_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_residue_iptm"] = torch.zeros_like(complex_plddt)
             out_dict["design_iptm"] = torch.zeros_like(complex_plddt)
@@ -709,6 +713,6 @@ class ConfidenceHeads(nn.Module):
             out_dict["design_ipsae_min"] = torch.zeros_like(complex_plddt)
             out_dict["design_to_target_ipsae"] = torch.zeros_like(complex_plddt)
             out_dict["target_to_design_ipsae"] = torch.zeros_like(complex_plddt)
-            out_dict["chain_pair_ipsae"] = torch.zeros_like(complex_plddt)
+            out_dict["chain_pair_ipsae"] = {}
 
         return out_dict

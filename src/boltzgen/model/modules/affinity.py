@@ -88,13 +88,12 @@ class AffinityModule(nn.Module):
         use_kernels: bool = False,
     ):
         z = self.z_linear(self.z_norm(z))
-        z = z.repeat_interleave(multiplicity, 0)
-
         z = (
             z
             + self.s_to_z_prod_in1(s_inputs)[:, :, None, :]
             + self.s_to_z_prod_in2(s_inputs)[:, None, :, :]
         )
+        z = z.repeat_interleave(multiplicity, 0)
 
         token_to_rep_atom = feats["token_to_rep_atom"]
         token_to_rep_atom = token_to_rep_atom.repeat_interleave(multiplicity, 0)

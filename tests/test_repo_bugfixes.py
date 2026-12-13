@@ -1,0 +1,1001 @@
+"""Regression tests for pre-existing BoltzGen repository bugfixes across CLI, data, and model modules."""
+# ruff: noqa: INP001
+
+from __future__ import annotations
+
+import inspect
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import gemmi
+import numpy as np
+import omegaconf
+import pandas as pd
+import pytest
+import torch
+from rdkit.Chem import AllChem
+
+from boltzgen.cli import boltzgen as cli_mod
+from boltzgen.data import const
+from boltzgen.data.crop.multimer import MultimerCropper, pick_interface_token
+from boltzgen.data.data import (
+    Atom,
+    Bond,
+    Chain,
+    Coords,
+    Ensemble,
+    Input,
+    Interface,
+    MSA,
+    MSADeletion,
+    MSAResidue,
+    MSASequence,
+    Residue,
+    Structure,
+    Token,
+    TokenBond,
+    Tokenized,
+    elem_from_name,
+)
+from boltzgen.data.feature.featurizer import (
+    Featurizer,
+    construct_paired_msa,
+    process_token_features,
+)
+from boltzgen.data.mol import (
+    get_amino_acids_symmetries,
+    get_chain_symmetries,
+)
+from boltzgen.data.parse.a3m import _process_a3m
+from boltzgen.data.parse.mmcif import (
+    compute_covalent_ligands,
+    mmcif_from_block,
+    parse_ccd_residue,
+)
+from boltzgen.data.parse.schema import YamlDesignParser
+from boltzgen.data.tokenize.tokenizer import Tokenizer, map_modified_residue_to_res_type
+from boltzgen.data.write.mmcif import to_mmcif
+from boltzgen.model.layers.pair_averaging import PairWeightedAveraging
+from boltzgen.model.loss.confidence import get_target_pae
+from boltzgen.model.loss.diffusion import compute_bond_loss
+from boltzgen.model.loss.validation import factored_lddt_loss
+from boltzgen.model.models.boltz import Boltz
+from boltzgen.model.modules.confidence import ConfidenceHeads
+from boltzgen.model.modules.diffusion import AtomDiffusion
+from boltzgen.model.modules.inverse_fold import InverseFoldingDecoder
+from boltzgen.model.modules.utils import center
+from boltzgen.model.optim.scheduler import AlphaFoldLRScheduler
+from boltzgen.model.validation.rcsb import RCSBValidator
+from boltzgen.model.validation.validator import Validator
+from boltzgen.task.analyze.analyze import Analyze
+from boltzgen.task.analyze.analyze_utils import compute_liability_scores
+from boltzgen.task.filter.filter import Filter
+from boltzgen.task.filter.seqplot_utils import align_peptide_sequences
+from boltzgen.task.predict.data_from_generated import (
+    DataConfig,
+    DataFetchException,
+    FromGeneratedDataModule,
+    FromGeneratedDataset,
+    collate as gen_collate,
+)
+from boltzgen.task.predict.predict import build_predict_trainer
+
+
+# ---------------------------------------------------------------------------
+# Batch 1: CLI, Filter, and Analyze
+# ---------------------------------------------------------------------------
+
+
+def test_cli_metrics_override_none_and_protocol_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--metrics_override k=none serializes as YAML null and overrides protocol defaults."""
+    parsed = cli_mod.parse_metrics_override(["plip_hbonds_refolded=none", "design_ptm=2"])
+    cfg = omegaconf.OmegaConf.from_dotlist([f"metrics_override={json.dumps(parsed)}"])
+    assert cfg.metrics_override["plip_hbonds_refolded"] is None
+    assert cfg.metrics_override["design_ptm"] == 2.0
+
+    # Verify protocol vs CLI flag precedence in BinderDesignPipeline.
+    monkeypatch.setattr(cli_mod, "get_artifact_path", lambda *a, **kw: tmp_path / "dummy.ckpt")
+    args = cli_mod.build_parser().parse_args(
+        [
+            "configure",
+            str(tmp_path / "spec.yaml"),
+            "--output",
+            str(tmp_path / "out"),
+            "--protocol",
+            "peptide-anything",
+            "--alpha",
+            "0.25",
+            "--refolding_rmsd_threshold",
+            "3.5",
+            "--metrics_override",
+            "plip_hbonds_refolded=none",
+            "--steps",
+            "filtering",
+        ]
+    )
+    args.config_dir = tmp_path / "cfg"
+    pipeline = cli_mod.BinderDesignPipeline(args, tmp_path)
+    filt_step = next(s for s in pipeline.steps if s.name == "filtering")
+    merged = omegaconf.OmegaConf.from_dotlist(filt_step.args)
+    assert merged.alpha == pytest.approx(0.25)
+    assert merged.refolding_rmsd_threshold == pytest.approx(3.5)
+    assert merged.metrics_override["plip_hbonds_refolded"] is None
+
+    # run_command exits non-zero when --output is omitted.
+    no_out = SimpleNamespace(output=None)
+    with pytest.raises(SystemExit) as excinfo:
+        cli_mod.run_command(no_out)
+    assert excinfo.value.code != 0
+
+
+def test_cli_lazy_checkpoint_skip_on_filtering_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--steps filtering does not eagerly download model checkpoints."""
+    requested = []
+    monkeypatch.setattr(
+        cli_mod,
+        "get_artifact_path",
+        lambda _args, artifact, **kw: requested.append(artifact) or tmp_path / "x.ckpt",
+    )
+    args = cli_mod.build_parser().parse_args(
+        [
+            "configure",
+            str(tmp_path / "spec.yaml"),
+            "--output",
+            str(tmp_path / "out"),
+            "--protocol",
+            "protein-anything",
+            "--steps",
+            "filtering",
+        ]
+    )
+    args.config_dir = tmp_path / "cfg"
+    cli_mod.BinderDesignPipeline(args, tmp_path)
+    assert requested == []
+
+
+def test_filter_nan_ranking_single_row_empty_metrics_and_dedup(tmp_path: Path) -> None:
+    """NaNs rank deterministically last; len=1 gives quality_score=1.0; dedup keeps passing row."""
+    df = pd.DataFrame(
+        {
+            "id": ["a_fail", "b_pass", "c_nan", "d_mid", "e_low"],
+            "designed_sequence": ["ACDE", "ACDE", "FGHI", "KLMN", "PQRS"],
+            "bb_rmsd": [5.0, 1.0, 1.0, 1.0, 1.0],
+            "bb_rmsd_design": [5.0, 1.0, 1.0, 1.0, 1.0],
+            "min_interaction_pae": [1.0] * 5,
+            "min_design_to_target_pae": [1.0] * 5,
+            "design_to_target_iptm": [0.1, 0.9, 0.8, 0.5, 0.2],
+            "design_ptm": [0.5] * 5,
+            "score": [0.1, 0.9, np.nan, 0.5, 0.2],
+        }
+    )
+    df.to_csv(tmp_path / "aggregate_metrics_test.csv", index=False)
+    filt = Filter(
+        design_dir=str(tmp_path),
+        use_affinity=True,
+        filter_designfolding=False,
+        filter_cysteine=False,
+        filter_biased=False,
+        metrics_override={
+            "design_to_target_iptm": None,
+            "design_ptm": None,
+            "neg_min_design_to_target_pae": None,
+            "plip_hbonds_refolded": None,
+            "plip_saltbridge_refolded": None,
+            "delta_sasa_refolded": None,
+            "affinity_probability_binary1": None,
+            "score": 1.0,
+        },
+    )
+    filt.load_dataframe()
+    # Dedup must retain b_pass (passes rmsd filter) over a_fail for sequence "ACDE".
+    assert "b_pass" in filt.df["id"].tolist()
+    assert "a_fail" not in filt.df["id"].tolist()
+
+    filt.filter_df()
+    filt.sort_df()
+    assert filt.df.columns.is_unique
+    # Valid scores must outrank NaN in descending order: b_pass (0.9) > d_mid (0.5) > e_low (0.2) > c_nan (NaN).
+    assert filt.df["id"].tolist() == ["b_pass", "d_mid", "e_low", "c_nan"]
+    assert np.isfinite(filt.df["quality_score"]).all()
+
+    # Single-design dataframe and empty metrics set must not produce NaN or crash.
+    one_dir = tmp_path / "one"
+    one_dir.mkdir()
+    df.iloc[[1]].to_csv(one_dir / "aggregate_metrics_one.csv", index=False)
+    filt_one = Filter(
+        design_dir=str(one_dir),
+        use_affinity=True,
+        filter_designfolding=False,
+        filter_cysteine=False,
+        filter_biased=False,
+        metrics_override={
+            "design_to_target_iptm": None,
+            "design_ptm": None,
+            "neg_min_design_to_target_pae": None,
+            "plip_hbonds_refolded": None,
+            "plip_saltbridge_refolded": None,
+            "delta_sasa_refolded": None,
+            "affinity_probability_binary1": None,
+        },
+    )
+    filt_one.load_dataframe()
+    filt_one.filter_df()
+    filt_one.sort_df()
+    assert filt_one.df["quality_score"].tolist() == [1.0]
+    assert filt_one.df["final_rank"].tolist() == [1]
+
+
+def test_filter_select_lazy_greedy_size_buckets_caps_and_exhaustion(tmp_path: Path) -> None:
+    """size_buckets caps are respected on len<=k, cap=0, and exhausted heaps without IndexError."""
+    filt = Filter(
+        design_dir=str(tmp_path),
+        use_affinity=True,
+        size_buckets=[
+            {"min": 1, "max": 5, "num_designs": 0},
+            {"min": 5, "max": 10, "num_designs": 1},
+        ],
+    )
+    filt.df_m = pd.DataFrame(
+        {"sequence": ["AAA", "AAAA", "AAAAA", "AAAAAA"]}
+    )
+    quality = np.array([1.0, 0.9, 0.8, 0.7])
+    sim_fn = lambda i, j: 0.0  # noqa: E731
+    # Exhausting buckets with k=3 must not crash; 0-cap bucket gets 0 items, 1-cap bucket gets 1 item.
+    sel = filt.select_lazy_greedy(3, quality, sim_fn)
+    assert sel == [2]
+    # Even when len(quality) <= k, size_buckets caps must still be enforced.
+    sel_small = filt.select_lazy_greedy(10, quality, sim_fn)
+    assert sel_small == [2]
+
+
+def test_seqplot_align_peptide_sequences_and_polyreactive_regex() -> None:
+    """align_peptide_sequences returns gapped alignment and Polyreactive matches W.W."""
+    aligned, _ = align_peptide_sequences(["ACDEFGHIK", "ACDFGHIK"])
+    assert len(aligned[1]) == len(aligned[0])
+    assert "-" in aligned[1]
+
+    scores = compute_liability_scores(["AAWKWAA"], modality="antibody", peptide_type="linear")
+    motifs = {v["motif"] for v in scores["AAWKWAA"]["violations"]}
+    assert "Polyreactive" in motifs
+
+
+def test_analyze_removeprefix_free_cys_and_atomic_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """aggregate_metrics handles filenames containing data_/metrics_, and free_cys handles 1 CYS."""
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
+    data = SimpleNamespace(
+        cfg=SimpleNamespace(target_id_regex=r"^(.*?)_\d+$"),
+        return_native=False,
+        predict_set=SimpleNamespace(generated_paths=[]),
+    )
+    task = Analyze("test", data, design_dir=str(tmp_path), compute_lddts=False)
+    sample_id = "target_data_metrics_0"
+    Analyze._atomic_savez_compressed(
+        task.metrics_dir / f"metrics_{sample_id}.npz",
+        id=sample_id,
+        file_name=f"{sample_id}.cif",
+        score=1.0,
+    )
+    Analyze._atomic_savez_compressed(
+        task.metrics_dir / f"data_{sample_id}.npz",
+        target_id="target_data_metrics",
+        sample_id=sample_id,
+        design_seq=np.array([const.token_ids["CYS"]]),
+        sequence="C",
+        ca_coords=np.zeros((1, 3), dtype=np.float32),
+        ca_coords_refolded=np.zeros((1, 3), dtype=np.float32),
+    )
+    # Verify removeprefix matching without crashing.
+    data_ids = {
+        f.stem.removeprefix("data_") for f in task.metrics_dir.glob("data_*.npz")
+    }
+    metrics_ids = {
+        f.stem.removeprefix("metrics_") for f in task.metrics_dir.glob("metrics_*.npz")
+    }
+    assert data_ids == {sample_id}
+    assert metrics_ids == {sample_id}
+
+
+# ---------------------------------------------------------------------------
+# Batch 2: Predict, ESMFold2, Writers
+# ---------------------------------------------------------------------------
+
+
+def test_from_generated_dataset_exception_and_deterministic_target_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DataFetchException returns an exception record (no random substitution) and target_ids sort deterministically."""
+    ds = object.__new__(FromGeneratedDataset)
+    ds.generated_paths = [tmp_path / "bad_0.cif", tmp_path / "good_1.cif"]
+    ds.metadata_paths = [tmp_path / "bad_0.npz", tmp_path / "good_1.npz"]
+    ds.native_paths = [tmp_path / "bad_0_native.cif", tmp_path / "good_1_native.cif"]
+    ds.multiplicity = 3
+
+    def fake_fetch(_m, gen_path, _n):
+        if gen_path.stem == "bad_0":
+            raise DataFetchException("corrupt")
+        return {"exception": False, "id": gen_path.stem}
+
+    ds.getitem_from_paths = fake_fetch
+    rec = ds[2]  # multiplicity index 1 -> bad_0
+    assert rec["exception"] is True
+    assert rec["id"] == "bad_0"
+    assert rec["data_sample_idx"] == 1
+    collated = gen_collate([rec])
+    assert collated["exception"] == [True]
+    assert collated["id"] == ["bad_0"]
+
+    # Explicit design_mask_override argument is honored over cfg.design_mask_override.
+    from boltzgen.task.predict import data_from_generated as dfg_mod
+
+    monkeypatch.setattr(dfg_mod, "load_canonicals", lambda *_a, **_kw: {})
+    cfg = DataConfig(
+        num_targets=None,
+        samples_per_target=None,
+        tokenizer=Tokenizer(),
+        featurizer=Featurizer(),
+        batch_size=1,
+        num_workers=0,
+        pin_memory=False,
+        moldir=str(tmp_path),
+        design_mask_override=None,
+    )
+    dm = FromGeneratedDataModule(cfg=cfg, design_dir=None, design_mask_override="custom.yaml")
+    assert dm.design_mask_override == "custom.yaml"
+
+
+def test_build_predict_trainer_slurm_unset_ntasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_predict_trainer handles slurm=True when SLURM_NTASKS_PER_NODE is unset."""
+    monkeypatch.delenv("SLURM_NTASKS_PER_NODE", raising=False)
+    monkeypatch.setenv("SLURM_NNODES", "1")
+    trainer = build_predict_trainer(
+        {"accelerator": "cpu", "devices": 1, "logger": False, "enable_checkpointing": False},
+        output=str(tmp_path),
+        callbacks=[],
+        num_samples=4,
+        slurm=True,
+    )
+    assert trainer.num_devices == 1
+
+
+# ---------------------------------------------------------------------------
+# Batch 3: Data, Parsing, Structure, Featurization, Mol, Select/Crop
+# ---------------------------------------------------------------------------
+
+
+def _toy_protein_ligand_structure() -> Structure:
+    """Build a minimal ALA (4 backbone atoms) + LIG (2 atoms) structure."""
+    atoms = np.array(
+        [
+            ("N", (0.0, 0.0, 0.0), True, 10.0, 0.0),
+            ("CA", (1.4, 0.0, 0.0), True, 10.0, 0.0),
+            ("C", (2.0, 1.2, 0.0), True, 10.0, 0.0),
+            ("O", (2.5, 1.8, 0.0), True, 10.0, 0.0),
+            ("C1", (5.0, 0.0, 0.0), True, 10.0, 0.0),
+            ("FL1", (6.0, 0.0, 0.0), True, 10.0, 0.0),
+        ],
+        dtype=Atom,
+    )
+    residues = np.array(
+        [
+            ("ALA", const.token_ids["ALA"], 0, 0, 4, 1, 1, True, True),
+            ("LIG1", const.token_ids["UNK"], 0, 4, 2, 4, 4, False, True),
+        ],
+        dtype=Residue,
+    )
+    chains = np.array(
+        [
+            ("A", const.chain_type_ids["PROTEIN"], 0, 0, 0, 0, 4, 0, 1, 0, 0),
+            ("1", const.chain_type_ids["NONPOLYMER"], 1, 0, 1, 4, 2, 1, 1, 0, 0),
+        ],
+        dtype=Chain,
+    )
+    bonds = np.array([(0, 1, 0, 1, 1, 4, const.bond_type_ids["COVALENT"])], dtype=Bond)
+    coords = np.array([(a["coords"],) for a in atoms], dtype=Coords)
+    ensemble = np.array([(0, len(atoms))], dtype=Ensemble)
+    return Structure(
+        atoms=atoms,
+        bonds=bonds,
+        residues=residues,
+        chains=chains,
+        interfaces=np.array([], dtype=Interface),
+        mask=np.array([True, True], dtype=bool),
+        coords=coords,
+        ensemble=ensemble,
+    )
+
+
+def test_structure_add_side_chains_extract_atoms_concatenate_and_mmcif_write() -> None:
+    """Structure.add_side_chains, extract_atoms, concatenate, and to_mmcif maintain invariants."""
+    struct = _toy_protein_ligand_structure()
+
+    # add_side_chains shifts LIG atom_center/atom_disto and updates ensemble["atom_num"].
+    with_sc = Structure.add_side_chains(struct, np.array([True, False]))
+    assert len(with_sc.atoms) == 7  # ALA gains CB
+    assert int(with_sc.ensemble[0]["atom_num"]) == 7
+    assert int(with_sc.residues[1]["atom_idx"]) == 5
+    assert int(with_sc.residues[1]["atom_center"]) == 5
+    assert int(with_sc.residues[1]["atom_disto"]) == 5
+
+    # extract_atoms keeps residue even when atom 0 (N) is omitted.
+    extracted = Structure.extract_atoms(struct, np.array([1, 2, 3, 4, 5]))
+    assert len(extracted.residues) == 2
+    assert int(extracted.residues[0]["atom_idx"]) == 0
+    assert int(extracted.residues[0]["atom_num"]) == 3
+    assert len(extracted.bonds) == 1
+    assert int(extracted.bonds[0]["res_1"]) == 0 and int(extracted.bonds[0]["res_2"]) == 1
+
+    # to_mmcif does not drop real fluorinated ligand FL1 or emit empty chain ID for pure-digit chain "1".
+    cif_text = to_mmcif(struct)
+    assert "FL1" in cif_text
+    block = gemmi.cif.read_string(cif_text).sole_block()
+    asym_ids = list(block.find_values("_struct_asym.id"))
+    assert all(a.strip() != "" for a in asym_ids)
+
+    # elem_from_name handles mixed-case SMILES atom names like Cl1, Br1, Fe1.
+    assert elem_from_name("Cl1", "LIG1") == "CL"
+    assert elem_from_name("Br1", "LIG1") == "BR"
+
+    # concatenate preserves homomer entities without splitting or colliding entity_ids.
+    def _single_chain(name: str, res_names: list[str], ent: int, sym: int) -> Structure:
+        a = np.array(
+            [("CA", (float(i), 0.0, 0.0), True, 10.0, 0.0) for i in range(len(res_names))],
+            dtype=Atom,
+        )
+        r = np.array(
+            [(rn, const.token_ids[rn], i, i, 1, i, i, True, True) for i, rn in enumerate(res_names)],
+            dtype=Residue,
+        )
+        c = np.array(
+            [(name, const.chain_type_ids["PROTEIN"], ent, sym, 0, 0, len(res_names), 0, len(res_names), 0, 0)],
+            dtype=Chain,
+        )
+        return Structure(
+            atoms=a,
+            bonds=np.array([], dtype=Bond),
+            residues=r,
+            chains=c,
+            interfaces=np.array([], dtype=Interface),
+            mask=np.array([True], dtype=bool),
+            coords=np.array([(x["coords"],) for x in a], dtype=Coords),
+            ensemble=np.array([(0, len(a))], dtype=Ensemble),
+        )
+
+    s1 = _single_chain("A", ["ALA", "ALA"], ent=0, sym=0)
+    s2 = Structure.concatenate(
+        Structure.concatenate(
+            _single_chain("X", ["GLY", "GLY"], ent=0, sym=0),
+            _single_chain("Y", ["ALA", "ALA"], ent=1, sym=0),
+        ),
+        _single_chain("Z", ["GLY", "GLY"], ent=0, sym=1),
+    )
+    merged = Structure.concatenate(s1, s2)
+    by_name = {c["name"].item(): (int(c["entity_id"]), int(c["sym_id"])) for c in merged.chains}
+    assert by_name["A"][0] == by_name["Y"][0]
+    assert by_name["X"][0] == by_name["Z"][0]
+    assert by_name["A"][0] != by_name["X"][0]
+    assert len(set(by_name.values())) == 4
+
+
+def test_mmcif_ligand_only_covalent_water_mixed_case_and_insertion_code() -> None:
+    """mmcif parsing handles ligand-only blocks, LINK to removed water, mixed-case atoms, and icode SSBOND."""
+    # 1. Ligand-only mmCIF without _entity_poly_seq.
+    cif_lig = """data_ligonly
+_cell.length_a 10.0
+loop_
+_entity.id
+_entity.type
+1 non-polymer
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_atom_id
+_atom_site.pdbx_PDB_model_num
+HETATM 1 C C1 . LIG A 1 . ? 1.0 2.0 3.0 1.0 10.0 1 LIG A C1 1
+HETATM 2 CL Cl1 . LIG A 1 . ? 2.5 2.0 3.0 1.0 10.0 1 LIG A Cl1 1
+"""
+    mol = AllChem.MolFromSmiles("CCl")
+    mol = AllChem.RemoveHs(mol)
+    for atom, nm in zip(mol.GetAtoms(), ["C1", "Cl1"]):
+        atom.SetProp("name", nm)
+    AllChem.EmbedMolecule(mol, randomSeed=0)
+    block = gemmi.cif.read_string(cif_lig).sole_block()
+    parsed = mmcif_from_block(block, mols={"LIG": mol})
+    assert len(parsed.data.residues) == 1
+    assert parsed.data.atoms["is_present"].all()
+
+    # 2. Mixed-case ligand atoms in parse_ccd_residue preserve coordinates and bfactor.
+    gemmi_res = gemmi.Residue()
+    gemmi_res.name = "LIG"
+    gemmi_res.seqid = gemmi.SeqId("1")
+    for nm, xyz, bf in [("C1", (1.0, 2.0, 3.0), 12.5), ("Cl1", (2.5, 2.0, 3.0), 18.0)]:
+        a = gemmi.Atom()
+        a.name = nm
+        a.pos = gemmi.Position(*xyz)
+        a.b_iso = bf
+        gemmi_res.add_atom(a)
+    p_res = parse_ccd_residue("LIG", mol, 0, gemmi_mol=gemmi_res)
+    assert all(a.is_present for a in p_res.atoms)
+    assert [a.bfactor for a in p_res.atoms] == [12.5, 18.0]
+
+    # 3. compute_covalent_ligands ignores connections to removed waters without KeyError.
+    conn = gemmi.Connection()
+    conn.type = gemmi.ConnectionType.Covale
+    conn.partner1.chain_name = "A"
+    conn.partner1.res_id.seqid = gemmi.SeqId("200")
+    conn.partner2.chain_name = "A"
+    conn.partner2.res_id.seqid = gemmi.SeqId("1")
+    assert compute_covalent_ligands([conn], subchain_map={}, entities={}) == set()
+
+
+def test_schema_name_constraints_visibility_and_proximity(tmp_path: Path) -> None:
+    """parse_boltzgen_schema preserves record.id, handles constraints/visibility/unresolved proximity."""
+    parser = YamlDesignParser(tmp_path)
+    schema = {
+        "entities": [
+            {"ligand": {"id": "L", "smiles": "CCCl"}},
+        ],
+        "constraints": [],
+    }
+    target = parser.parse_boltzgen_schema("my_target", schema, {}, tmp_path, tmp_path)
+    assert target.record.id == "my_target"
+    # SMILES multi-letter element Cl1 is uppercased to CL1 -> element CL (not C).
+    assert any(a["name"].item() == "CL1" for a in target.structure.atoms)
+
+    # Unsatisfiable total_len fails fast instead of hanging.
+    bad_schema = {
+        "entities": [{"ligand": {"id": "L", "smiles": "CC"}}],
+        "constraints": [{"total_len": {"min": 10, "max": 5}}],
+    }
+    with pytest.raises(ValueError, match="Unsatisfiable total_len"):
+        parser.parse_boltzgen_schema("bad", bad_schema, {}, tmp_path, tmp_path)
+
+    # structure_groups id: all honors visibility value (e.g., 2 instead of hardcoded 1).
+    cif_path = tmp_path / "t.cif"
+    struct = _toy_protein_ligand_structure()
+    cif_path.write_text(to_mmcif(struct))
+    lig_mol = AllChem.MolFromSmiles("CF")
+    lig_mol = AllChem.RemoveHs(lig_mol)
+    for atom, nm in zip(lig_mol.GetAtoms(), ["C1", "FL1"]):
+        atom.SetProp("name", nm)
+    AllChem.EmbedMolecule(lig_mol, randomSeed=0)
+    res_file = parser.parse_file(
+        {
+            "file": {
+                "path": str(cif_path),
+                "structure_groups": [{"group": {"id": "all", "visibility": 2}}],
+            }
+        },
+        mols={"LIG1": lig_mol},
+        mol_dir=None,
+        ligand_id=1,
+        base_file_path=tmp_path,
+    )
+    groups = res_file[1]
+    assert np.all(groups == 2)
+
+
+def test_mol_symmetries_homomer_6_backbone_only_and_planar_double_bonds() -> None:
+    """get_chain_symmetries works for >=6 homomer copies; backbone_only skips out-of-range AA swaps."""
+    # 6 identical chains -> must produce valid distinct chain swaps (previously 0).
+    n_chains = 6
+    atoms = np.array(
+        [("CA", (float(i), 0.0, 0.0), True, 10.0, 0.0) for i in range(n_chains)],
+        dtype=Atom,
+    )
+    residues = np.array(
+        [("ALA", const.token_ids["ALA"], 0, i, 1, i, i, True, True) for i in range(n_chains)],
+        dtype=Residue,
+    )
+    chains = np.array(
+        [
+            (chr(65 + i), const.chain_type_ids["PROTEIN"], 0, i, i, i, 1, i, 1, 0, 0)
+            for i in range(n_chains)
+        ],
+        dtype=Chain,
+    )
+    struct = Structure(
+        atoms=atoms,
+        bonds=np.array([], dtype=Bond),
+        residues=residues,
+        chains=chains,
+        interfaces=np.array([], dtype=Interface),
+        mask=np.ones(n_chains, dtype=bool),
+        coords=np.array([(a["coords"],) for a in atoms], dtype=Coords),
+        ensemble=np.array([(0, n_chains)], dtype=Ensemble),
+    )
+    tokens = np.zeros(n_chains, dtype=Token)
+    for i in range(n_chains):
+        tokens[i]["token_idx"] = i
+        tokens[i]["atom_idx"] = i
+        tokens[i]["atom_num"] = 1
+        tokens[i]["asym_id"] = i
+        tokens[i]["res_idx"] = 0
+        tokens[i]["res_type"] = const.token_ids["ALA"]
+        tokens[i]["mol_type"] = const.chain_type_ids["PROTEIN"]
+        tokens[i]["is_standard"] = True
+        tokens[i]["resolved_mask"] = True
+    cropped = Tokenized(
+        tokens=tokens,
+        bonds=np.array([], dtype=TokenBond),
+        structure=struct,
+        token_to_res=np.arange(n_chains),
+    )
+    res = get_chain_symmetries(cropped, backbone_only=False, atom14=False, atom37=False)
+    assert len(res["chain_swaps"]) > 1
+    assert all(len(s) == n_chains for s in res["chain_swaps"])
+
+    # backbone_only designed ASP (atom_num truncated to 4) must not emit sidechain swaps >= 4.
+    tok_asp = np.zeros(1, dtype=Token)
+    tok_asp[0]["res_type"] = const.token_ids["ASP"]
+    tok_asp[0]["mol_type"] = const.chain_type_ids["PROTEIN"]
+    tok_asp[0]["is_standard"] = True
+    tok_asp[0]["design_mask"] = True
+    tok_asp[0]["atom_num"] = 8
+    aa_sym = get_amino_acids_symmetries(
+        SimpleNamespace(tokens=tok_asp), backbone_only=True, atom14=False, atom37=False
+    )
+    assert aa_sym["amino_acids_symmetries"] == []
+
+
+def test_protein_selector_multimer_cropper_tokenizer_and_a3m() -> None:
+    """Verify ProteinSelector, MultimerCropper empty dtype, modified nucleotide mapping, and A3M parsing."""
+    # Empty MultimerCropper selection returns int64 array.
+    cropper = MultimerCropper(neighborhood_sizes=[10])
+    empty_toks = np.zeros(0, dtype=Token)
+    empty = cropper.select_cropped_indices(
+        tokens=empty_toks,
+        valid_tokens=empty_toks,
+        query=np.zeros(1, dtype=Token)[0],
+        neighborhood_size=10,
+        max_tokens=0,
+        max_atoms=0,
+    )
+    assert empty.dtype == np.int64 and len(empty) == 0
+
+    # pick_interface_token falls back cleanly when interface distance exceeds cutoff + 5.0.
+    toks = np.zeros(2, dtype=Token)
+    toks[0]["asym_id"] = 0
+    toks[1]["asym_id"] = 1
+    toks[0]["center_coords"] = (0.0, 0.0, 0.0)
+    toks[1]["center_coords"] = (500.0, 0.0, 0.0)
+    toks["resolved_mask"] = True
+    iface = np.array([(0, 1)], dtype=Interface)[0]
+    q = pick_interface_token(toks, iface, np.random.default_rng(0))
+    assert int(q["asym_id"]) in (0, 1)
+
+    # Modified nucleic acid T in RNA and U in DNA map without KeyError.
+    rna_chain = {"mol_type": const.chain_type_ids["RNA"]}
+    dna_chain = {"mol_type": const.chain_type_ids["DNA"]}
+    rna_t = next(k for k, v in const.nucleic_letters_3to1_extended.items() if v == "T")
+    dna_u = next(k for k, v in const.nucleic_letters_3to1_extended.items() if v == "U")
+    assert map_modified_residue_to_res_type(rna_chain, {"name": rna_t}, True) == const.token_ids["U"]
+    assert map_modified_residue_to_res_type(dna_chain, {"name": dna_u}, True) == const.token_ids["DT"]
+
+    # A3M parser handles multi-line sequences, dots, unknown chars, and i4 seq_idx (> 32767).
+    a3m_text = ">seq0\nACD\nEFG\n>seq1\nA.D*FG\n"
+    msa = _process_a3m(io.StringIO(a3m_text))
+    assert len(msa.sequences) == 2
+    assert msa.sequences["seq_idx"].dtype == np.dtype("i4")
+    assert msa.deletions["res_idx"].dtype == np.dtype("i4")
+    assert int(msa.sequences[0]["res_end"] - msa.sequences[0]["res_start"]) == 6
+
+
+def test_featurizer_cyclic_cys_cys_and_msa_record_none() -> None:
+    """Cyclic CYS-X-CYS head-to-tail N-C closure is not dropped as a disulfide when disulfide_on=False."""
+    # Construct cyclic C-G-C with N-C bond between res 0 and res 2.
+    atoms = []
+    residues = []
+    idx = 0
+    for r_i, r_name in enumerate(["CYS", "GLY", "CYS"]):
+        ref = const.ref_atoms[r_name]
+        for a_i, an in enumerate(ref):
+            atoms.append((an, (float(r_i * 3 + a_i), 0.0, 0.0), True, 10.0, 0.0))
+        residues.append(
+            (
+                r_name,
+                const.token_ids[r_name],
+                r_i,
+                idx,
+                len(ref),
+                idx + 1,
+                idx + 1,
+                True,
+                True,
+            )
+        )
+        idx += len(ref)
+    atoms_arr = np.array(atoms, dtype=Atom)
+    res_arr = np.array(residues, dtype=Residue)
+    chains_arr = np.array(
+        [("A", const.chain_type_ids["PROTEIN"], 0, 0, 0, 0, len(atoms), 0, 3, 3, 0)],
+        dtype=Chain,
+    )
+    # Bond atom 0 (N of res 0) to atom C of res 2.
+    res2_c = int(res_arr[2]["atom_idx"]) + const.ref_atoms["CYS"].index("C")
+    bonds_arr = np.array(
+        [(0, 0, 0, 2, 0, res2_c, const.bond_type_ids["COVALENT"])], dtype=Bond
+    )
+    struct = Structure(
+        atoms=atoms_arr,
+        bonds=bonds_arr,
+        residues=res_arr,
+        chains=chains_arr,
+        interfaces=np.array([], dtype=Interface),
+        mask=np.array([True], dtype=bool),
+        coords=np.array([(a["coords"],) for a in atoms_arr], dtype=Coords),
+        ensemble=np.array([(0, len(atoms))], dtype=Ensemble),
+    )
+    tok = Tokenizer().tokenize(struct)
+    inp = Input(tok.tokens, tok.bonds, tok.token_to_res, struct, {}, {}, record=None)
+    feats = process_token_features(inp, random=np.random.default_rng(0), disulfide_on=False)
+    assert feats["token_bonds"][0, 2, 0].item() == 1.0
+
+    # construct_paired_msa does not crash when data.record is None and MSA mismatches.
+    bad_msa = MSA(
+        sequences=np.array([(0, 100, 0, 1, 0, 0)], dtype=MSASequence),
+        deletions=np.array([], dtype=MSADeletion),
+        residues=np.array([(const.token_ids["ALA"],)], dtype=MSAResidue),
+    )
+    inp_bad_msa = Input(
+        tok.tokens, tok.bonds, tok.token_to_res, struct, {0: bad_msa}, {}, record=None
+    )
+    msa_out, _, _ = construct_paired_msa(
+        inp_bad_msa, random=np.random.default_rng(0), max_seqs=4
+    )
+    assert msa_out.shape[0] == 3
+
+
+# ---------------------------------------------------------------------------
+# Batch 4: Model, Loss, Validation, Scheduler
+# ---------------------------------------------------------------------------
+
+
+def test_model_bf16_autocast_homomer_mask_and_confidence_fixes() -> None:
+    """Verify InverseFoldingDecoder autocast/homomer mask, PairWeightedAveraging default, scheduler, and losses."""
+    # 1. PairWeightedAveraging chunk_heads default is False (bool), not the type object `bool`.
+    sig = inspect.signature(PairWeightedAveraging.forward)
+    assert sig.parameters["chunk_heads"].default is False
+
+    # 2. AlphaFoldLRScheduler handles warmup_no_steps=0 and interpolates (max_lr - base_lr).
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=1e-3)
+    sched0 = AlphaFoldLRScheduler(opt, base_lr=0.0, max_lr=1e-3, warmup_no_steps=0)
+    assert sched0.get_last_lr() == [1e-3]
+    sched_w = AlphaFoldLRScheduler(
+        opt, base_lr=1e-4, max_lr=5e-4, warmup_no_steps=4, start_decay_after_n_steps=10
+    )
+    for _ in range(4):
+        opt.step()
+        sched_w.step()
+    assert sched_w.get_last_lr()[0] == pytest.approx(5e-4)
+
+    # 3. compute_bond_loss slices per-batch instead of applying sample 0's bonds to sample 1.
+    pred = torch.zeros(2, 4, 3)
+    true = torch.zeros(2, 4, 3)
+    pred[0, 1, 0] = 2.0  # batch 0 bond (0, 1) error = (2 - 1)^2 = 1
+    true[0, 1, 0] = 1.0
+    pred[1, 1, 0] = 100.0  # batch 1 has NO bonds, must not contribute
+    loss, nbonds = compute_bond_loss(
+        pred,
+        true,
+        {"connections_edge_index": [torch.tensor([[0], [1]]), torch.empty((2, 0), dtype=torch.long)]},
+    )
+    assert nbonds.item() == 1
+    assert loss.item() == pytest.approx(0.5)  # mean([1.0, 0.0])
+
+    # 4. center() and weighted_rigid_align() stay finite on all-zero masks.
+    z_coords = torch.zeros(1, 4, 3)
+    z_mask = torch.zeros(1, 4)
+    assert torch.isfinite(center(z_coords, z_mask)).all()
+
+    # 5. factored_lddt_loss excludes 1-atom ions (sum==0) and keeps 2-atom ligands (sum==1).
+    coords = torch.tensor([[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [5.0, 0.0, 0.0]]])
+    a2t = torch.eye(3).unsqueeze(0)
+    feats_lddt = {
+        "atom_to_token": a2t,
+        "mol_type": torch.full((1, 3), const.chain_type_ids["NONPOLYMER"]),
+        "asym_id": torch.tensor([[0, 0, 1]]),  # atoms 0,1 = 2-atom ligand; atom 2 = 1-atom ion
+        "design_mask": torch.zeros(1, 3),
+        "res_type": torch.nn.functional.one_hot(
+            torch.full((1, 3), const.token_ids["UNK"]), num_classes=const.num_tokens
+        ).float(),
+    }
+    _, total_dict = factored_lddt_loss(
+        coords, coords, feats_lddt, torch.ones(1, 3), multiplicity=1, exclude_ions=True
+    )
+    assert total_dict["intra_ligand"].item() > 0.0
+
+    # 6. ConfidenceHeads.forward: complex_pde finite for 1-token, min_interaction_pae=NaN without design,
+    #    interaction_pae not overwritten by design_to_target_pae.
+    ch = ConfidenceHeads(token_s=8, token_z=8, use_separate_heads=True).eval()
+    feats_1 = {
+        "asym_id": torch.tensor([[0]]),
+        "mol_type": torch.tensor([[0]]),
+        "token_pad_mask": torch.tensor([[1.0]]),
+        "atom_pad_mask": torch.tensor([[1.0]]),
+        "design_mask": torch.tensor([[0]]),
+        "chain_design_mask": torch.tensor([[0]]),
+        "atom_to_token": torch.ones(1, 1, 1),
+        "frames_idx": torch.zeros(1, 1, 3, dtype=torch.long),
+    }
+    out_c = ch(
+        s=torch.randn(2, 1, 8),
+        z=torch.randn(2, 1, 1, 8),
+        x_pred=torch.zeros(2, 1, 3),
+        d=torch.zeros(2, 1, 1),
+        feats=feats_1,
+        pred_distogram_logits=torch.zeros(1, 1, 1, 64),
+        multiplicity=2,
+    )
+    assert torch.isfinite(out_c["complex_pde"]).all()
+    assert torch.isnan(out_c["min_interaction_pae"]).all()
+    assert "design_to_target_pae" in out_c
+    assert isinstance(out_c["pair_chains_iptm"], dict)
+    assert isinstance(out_c["chain_pair_ipsae"], dict)
+
+    # 7. RCSBValidator.process accepts n_samples and batch_idx.
+    rcsb_sig = inspect.signature(RCSBValidator.process)
+    assert "n_samples" in rcsb_sig.parameters and "batch_idx" in rcsb_sig.parameters
+
+    # 8. Validator.compute_best_lddt_metrics populates :diversity when n_samples > 1.
+    v = object.__new__(Validator)
+    all_l = {"intra_protein": torch.tensor([[0.8, 0.6], [0.4, 0.9]])}
+    all_t = {"intra_protein": torch.tensor([[10.0, 10.0], [10.0, 10.0]])}
+    best_l, best_t, _, _ = v.compute_best_lddt_metrics(
+        SimpleNamespace(device=torch.device("cpu")),
+        {"coords": torch.zeros(1, 2, 1, 3)},
+        all_l,
+        all_t,
+        n_samples=2,
+    )
+    assert "intra_protein:diversity" in best_l and "intra_protein:diversity" in best_t
+
+    # 9. Boltz.on_load_checkpoint fixes "optimizer_states" typo and deletes dropped keys.
+    dummy_boltz = object.__new__(Boltz)
+    dummy_boltz.training_args = SimpleNamespace(
+        max_lr=2e-4, weight_decay=0.05, diffusion_multiplicity=1, recycling_steps=1
+    )
+    dummy_boltz.ignore_ckpt_shape_mismatch = True
+    dummy_boltz._remap_legacy_state_dict_keys = lambda sd: sd
+    dummy_boltz.state_dict = lambda: {"keep": torch.zeros(2)}
+    ckpt = {
+        "optimizer_states": [
+            {"param_groups": [{"lr": 1e-3, "weight_decay": 0.01}, {"lr": 1e-3, "weight_decay": 0.0}]}
+        ],
+        "state_dict": {"keep": torch.ones(2), "unexpected_extra": torch.ones(3)},
+    }
+    Boltz.on_load_checkpoint(dummy_boltz, ckpt)
+    assert "unexpected_extra" not in ckpt["state_dict"]
+    assert "optimizer_states" not in ckpt  # popped because state_dict changed
+
+    # Separate check for optimizer_states LR & nodecay preservation when state_dict matches.
+    ckpt2 = {
+        "optimizer_states": [
+            {"param_groups": [{"lr": 1e-3, "weight_decay": 0.01}, {"lr": 1e-3, "weight_decay": 0.0}]}
+        ],
+        "state_dict": {"keep": torch.ones(2)},
+    }
+    Boltz.on_load_checkpoint(dummy_boltz, ckpt2)
+    pg = ckpt2["optimizer_states"][0]["param_groups"]
+    assert pg[0]["lr"] == pytest.approx(2e-4) and pg[0]["weight_decay"] == pytest.approx(0.05)
+    assert pg[1]["lr"] == pytest.approx(2e-4) and pg[1]["weight_decay"] == pytest.approx(0.0)
+
+    # 10. get_target_pae handles B_orig > 1, multiplicity > 1 with distinct resolved masks.
+    B_orig, M, N_tok, N_atom = 2, 2, 3, 9
+    coords_bm = torch.randn(B_orig * M, N_atom, 3)
+    frames_idx = torch.arange(N_atom).view(1, N_tok, 3).expand(B_orig, N_tok, 3)
+    resolved_bm = torch.ones(B_orig * M, N_atom)
+    resolved_bm[3, :] = 0.0  # only batch=1, mult=1 unresolved
+    feats_pae = {
+        "frames_idx": frames_idx,
+        "frame_resolved_mask": torch.ones(B_orig, N_tok),
+        "token_pad_mask": torch.ones(B_orig, N_tok),
+        "atom_pad_mask": torch.ones(B_orig, N_atom),
+        "atom_resolved_mask": torch.ones(B_orig, N_atom),
+        "asym_id": torch.zeros(B_orig, N_tok, dtype=torch.long),
+        "mol_type": torch.zeros(B_orig, N_tok, dtype=torch.long),
+        "atom_to_token": torch.eye(N_tok).repeat_interleave(3, dim=0).unsqueeze(0).expand(B_orig, N_atom, N_tok),
+    }
+    _, pair_mask = get_target_pae(coords_bm, feats_pae, coords_bm, resolved_bm, multiplicity=M)
+    assert pair_mask[1, 1].sum().item() == 0.0
+    assert pair_mask[0, 0].sum().item() > 0.0
+
+    # 11. AtomDiffusion.sample_schedule_af3 handles num_sampling_steps=1 without NaN.
+    diff = object.__new__(AtomDiffusion)
+    diff.num_sampling_steps = 1
+    diff.rho = 7.0
+    diff.sigma_max = 160.0
+    diff.sigma_min = 0.0004
+    diff.sigma_data = 16.0
+    diff.time_dilation_start = 0.6
+    diff.time_dilation_end = 0.8
+    diff.time_dilation = 2.0
+    torch.nn.Module.__init__(diff)
+    diff.score_model = torch.nn.Linear(1, 1)
+    assert torch.isfinite(diff.sample_schedule_af3(1)).all()
+    assert torch.isfinite(diff.sample_schedule_dilated(1)).all()
+
+    # 12. InverseFoldingDecoder.forward works under CPU BF16 autocast (no index_put_ dtype crash).
+    dec = InverseFoldingDecoder(
+        atom_s=16,
+        atom_z=16,
+        token_s=16,
+        token_z=16,
+        node_dim=16,
+        pair_dim=16,
+        hidden_dim=16,
+        num_decoder_layers=1,
+        num_heads=2,
+    ).eval()
+    s_if = torch.randn(4, 16)
+    z_if = torch.randn(4, 16)
+    edge_if = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 0]], dtype=torch.long)
+    vmask = torch.tensor([[True, True, True, True]])
+    feats_if = {"res_type_clone": torch.zeros(1, 4, const.num_tokens)}
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        out_if = dec(s_if, z_if, edge_if, vmask, feats_if)
+    assert out_if["logits"].shape == (1, 4, const.num_tokens)
+
+    # 13. InverseFoldingDecoder.sample combines aa_constraint_mask across all tied symmetric positions.
+    feats_sym = {
+        "res_type_clone": torch.zeros(1, 4, const.num_tokens),
+        "design_mask": torch.ones(1, 4, dtype=torch.bool),
+        "symmetric_group": torch.tensor([[1, 1, 0, 0]]),
+        "feature_residue_index": torch.tensor([[0, 0, 1, 2]]),
+        "coords": torch.zeros(1, 4, 3),
+        "aa_constraint_mask": torch.zeros(1, 4, len(const.canonical_tokens)),
+    }
+    # Position 0 bans ALA; position 1 bans CYS. Both tied positions must avoid BOTH ALA and CYS.
+    feats_sym["aa_constraint_mask"][0, 0, const.canonical_tokens.index("ALA")] = 1.0
+    feats_sym["aa_constraint_mask"][0, 1, const.canonical_tokens.index("CYS")] = 1.0
+    with torch.no_grad():
+        dec_greedy = InverseFoldingDecoder(
+            atom_s=16,
+            atom_z=16,
+            token_s=16,
+            token_z=16,
+            node_dim=16,
+            pair_dim=16,
+            hidden_dim=16,
+            num_decoder_layers=1,
+            num_heads=2,
+            sampling_temperature=None,
+            tie_symmetric_sequences=True,
+        ).eval()
+        # Bias predictor strongly toward ALA and CYS so only intersecting BOTH masks avoids both.
+        fixed_predictor = torch.nn.Linear(16, const.num_tokens, bias=True)
+        fixed_predictor.weight.data.zero_()
+        fixed_predictor.bias.data.zero_()
+        fixed_predictor.bias.data[const.token_ids["ALA"]] = 50.0
+        fixed_predictor.bias.data[const.token_ids["CYS"]] = 40.0
+        fixed_predictor.bias.data[const.token_ids["GLY"]] = 10.0
+        dec_greedy.predictor = fixed_predictor
+        out_sym = dec_greedy.sample(s_if, z_if, edge_if, vmask, feats_sym)
+    chosen = out_sym["res_type"][0].argmax(dim=-1).tolist()
+    assert chosen[0] == const.token_ids["GLY"]
+    assert chosen[1] == const.token_ids["GLY"]

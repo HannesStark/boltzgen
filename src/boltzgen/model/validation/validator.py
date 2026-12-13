@@ -222,9 +222,9 @@ class Validator(nn.Module):
                 pred_d=pred_dist_i,
             )
 
-        for key in disto_lddt_dict_:
-            disto_lddt_dict[key][k, 0] = disto_lddt_dict_[key].item()
-            disto_total_dict[key][k, 0] = disto_total_dict_[key].item()
+            for key in disto_lddt_dict_:
+                disto_lddt_dict[key][k, 0] = disto_lddt_dict_[key].item()
+                disto_total_dict[key][k, 0] = disto_total_dict_[key].item()
 
         for key in disto_lddt_dict:
             # Take min over distograms and average over conformers. Add batch dimension.
@@ -355,6 +355,16 @@ class Validator(nn.Module):
                 best_complex_total_dict[key + suffix] = all_total_dict[key][
                     torch.arange(n_samples), best_complex_idx
                 ].mean(dim=0)[None]
+
+            # Diversity across diffusion samples (std across samples, averaged over conformers)
+            suffix = ":diversity"
+            for key in all_lddt_dict:
+                div_val = all_lddt_dict[key].std(dim=0).mean(dim=0)[None]
+                div_tot = all_total_dict[key].mean(dim=(0, 1))[None]
+                best_lddt_dict[key + suffix] = div_val
+                best_total_dict[key + suffix] = div_tot
+                best_complex_lddt_dict[key + suffix] = div_val
+                best_complex_total_dict[key + suffix] = div_tot
 
         else:
             # Take average across conformers in ensemble.
@@ -594,6 +604,14 @@ class Validator(nn.Module):
                     else avg_lddt[idx_dataset][m].item()
                 )
                 self.fold_metrics["lddt"][idx_dataset][m].reset()
+                for extra_suffix in (":precision", ":diversity"):
+                    extra_key = m_ + extra_suffix
+                    if extra_key in self.fold_metrics["lddt"][idx_dataset]:
+                        self.fold_metrics["lddt"][idx_dataset][extra_key].reset()
+                for suffix_c in (":recall", ":precision", ":diversity"):
+                    c_key = m_ + suffix_c
+                    if c_key in self.fold_metrics["complex_lddt"][idx_dataset]:
+                        self.fold_metrics["complex_lddt"][idx_dataset][c_key].reset()
                 model.log(
                     f"{logname}/lddt_{m_}{dataset_name}",
                     avg_lddt[idx_dataset][m],

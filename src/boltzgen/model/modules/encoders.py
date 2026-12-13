@@ -517,24 +517,27 @@ class AtomEncoder(Module):
                 single_to_keys, indexing_matrix=keys_indexing_matrix, W=W, H=H
             )
 
-        atom_ref_pos_queries = atom_ref_pos.view(B, K, W, 1, 3)
-        atom_ref_pos_keys = to_keys(atom_ref_pos).view(B, K, 1, H, 3)
+        with torch.autocast("cuda", enabled=False):
+            atom_ref_pos_queries = atom_ref_pos.view(B, K, W, 1, 3)
+            atom_ref_pos_keys = to_keys(atom_ref_pos).view(B, K, 1, H, 3)
 
-        d = atom_ref_pos_keys - atom_ref_pos_queries  # Float['b k w h 3']
-        d_norm = torch.sum(d * d, dim=-1, keepdim=True)  # Float['b k w h 1']
-        d_norm = 1 / (1 + d_norm)  # AF3 feeds in the reciprocal of the distance norm
+            d = atom_ref_pos_keys - atom_ref_pos_queries  # Float['b k w h 3']
+            d_norm = torch.sum(d * d, dim=-1, keepdim=True)  # Float['b k w h 1']
+            d_norm = 1 / (1 + d_norm)  # AF3 feeds in the reciprocal of the distance norm
 
-        atom_mask_queries = atom_mask.view(B, K, W, 1)
-        atom_mask_keys = (
-            to_keys(atom_mask.unsqueeze(-1).float()).view(B, K, 1, H).bool()
-        )
-        atom_uid_queries = atom_uid.view(B, K, W, 1)
-        atom_uid_keys = to_keys(atom_uid.unsqueeze(-1).float()).view(B, K, 1, H).long()
-        v = (
-            (atom_mask_queries & atom_mask_keys & (atom_uid_queries == atom_uid_keys))
-            .float()
-            .unsqueeze(-1)
-        )  # Bool['b k w h 1']
+            atom_mask_queries = atom_mask.view(B, K, W, 1)
+            atom_mask_keys = (
+                to_keys(atom_mask.unsqueeze(-1).float()).view(B, K, 1, H).bool()
+            )
+            atom_uid_queries = atom_uid.view(B, K, W, 1)
+            atom_uid_keys = (
+                to_keys(atom_uid.unsqueeze(-1).float()).view(B, K, 1, H).long()
+            )
+            v = (
+                (atom_mask_queries & atom_mask_keys & (atom_uid_queries == atom_uid_keys))
+                .float()
+                .unsqueeze(-1)
+            )  # Bool['b k w h 1']
 
         p = self.embed_atompair_ref_pos(d) * v
         p = p + self.embed_atompair_ref_dist(d_norm) * v
@@ -778,6 +781,7 @@ class AtomAttentionDecoder(Module):
             s_feat = torch.zeros(
                 (q.shape[0], feats["res_type"].shape[1], q.shape[-1]),
                 device=idx_expanded.device,
+                dtype=src.dtype,
             )
             s_feat.scatter_add_(dim=1, index=idx_expanded, src=src)
 

@@ -198,13 +198,22 @@ class ProteinSelector(Selector):
             raise NotImplementedError
 
         # Select "design_mask" feature in the tokens
+        orig_tok_to_pos = {
+            int(tok_idx): pos for pos, tok_idx in enumerate(data.tokens["token_idx"])
+        }
         task_distribution = self.probabilities[task]
         weights, functions = zip(*task_distribution)
         selection_fn = self.selection_functions[random.choice(functions, p=weights)]
         tokens = selection_fn(tokens, random)
 
-        # Reset token_idx and token bonds
+        # Reset token_idx, token_to_res, and token bonds
         old_indices = tokens["token_idx"]
+        keep_positions = [orig_tok_to_pos[int(old)] for old in old_indices]
+        token_to_res = (
+            data.token_to_res[keep_positions]
+            if data.token_to_res is not None
+            else None
+        )
         old_to_new = {old: new for new, old in enumerate(old_indices)}
         token_bonds = data.bonds
         token_bonds = np.array(
@@ -229,7 +238,9 @@ class ProteinSelector(Selector):
         # Sample whether to give the secondary structure as input
         self.run_ss_mask_specification(tokens, random)
 
-        tokenized_selected = replace(data, tokens=tokens, bonds=token_bonds)
+        tokenized_selected = replace(
+            data, tokens=tokens, bonds=token_bonds, token_to_res=token_to_res
+        )
         return tokenized_selected, task + str(selection_fn)
 
     def run_ss_mask_specification(
@@ -261,7 +272,7 @@ class ProteinSelector(Selector):
             start = end
         if random.random() > 0.5:
             interval_mask = np.zeros_like(design_mask).astype(bool)
-            interval_mask[start:end] = True
+            interval_mask[start:] = True
             tokens["design_ss_mask"][design_mask & interval_mask] = 1
 
     def run_target_msa_sampling(self, tokens: np.ndarray, random: np.random.Generator):
@@ -283,7 +294,8 @@ class ProteinSelector(Selector):
                 keep_msa_prob = self.max_msa_prob
             else:
                 keep_msa_prob = (
-                    (self.max_msa_prob - self.min_msa_prob)
+                    self.min_msa_prob
+                    + (self.max_msa_prob - self.min_msa_prob)
                     * (l - 1)
                     / self.target_msa_sampling_length_cutoff
                 )

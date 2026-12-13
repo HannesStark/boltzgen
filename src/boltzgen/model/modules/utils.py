@@ -38,7 +38,7 @@ class SwiGLU(Module):
 def center(atom_coords, atom_mask):
     atom_mean = torch.sum(
         atom_coords * atom_mask[:, :, None], dim=1, keepdim=True
-    ) / torch.sum(atom_mask[:, :, None], dim=1, keepdim=True)
+    ) / torch.sum(atom_mask[:, :, None], dim=1, keepdim=True).clamp(min=1e-7)
     atom_coords = atom_coords - atom_mean
     return atom_coords
 

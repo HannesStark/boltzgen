@@ -115,6 +115,83 @@ def release_unused_cached_models(retain_keys: set) -> None:
             torch.cuda.empty_cache()
 
 
+def build_predict_trainer(
+    trainer_cfg: dict,
+    *,
+    output: str,
+    callbacks: list,
+    num_samples: int,
+    slurm: bool = False,
+) -> Trainer:
+    """Configure and validate a Lightning Trainer for single- or multi-GPU prediction."""
+    trainer_args = dict(trainer_cfg)
+    if slurm:
+        raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
+        trainer_args["devices"] = int(raw_ntasks) if raw_ntasks is not None else "auto"
+        trainer_args["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
+
+    devices = trainer_args.get("devices", 1)
+    num_devices = (
+        len(devices)
+        if isinstance(devices, (list, listconfig.ListConfig))
+        else devices
+    )
+    strategy = "auto"
+    if isinstance(num_devices, int) and num_devices > 1:
+        strategy = DDPStrategy()
+        if num_devices > num_samples:
+            count = max(1, num_samples)
+            devices = (
+                list(devices)[:count]
+                if isinstance(devices, (list, listconfig.ListConfig))
+                else count
+            )
+            msg = f"Fewer designs than devices. Setting devices to {devices}."
+            print(msg)
+            trainer_args["devices"] = devices
+
+    if (
+        not slurm
+        and os.environ.get("SLURM_NTASKS") == "1"
+        and trainer_args.get("num_nodes", 1) == 1
+        and not TorchElasticEnvironment.detect()
+    ):
+        # One SLURM task reserves GPUs but does not launch DDP workers.
+        # Materialize iterables once so checking cannot consume a generator.
+        plugins = trainer_args.get("plugins")
+        if plugins is None:
+            plugins = []
+        elif isinstance(plugins, Iterable):
+            plugins = list(plugins)
+        else:
+            plugins = [plugins]
+        if not any(isinstance(plugin, ClusterEnvironment) for plugin in plugins):
+            plugins.append(LightningEnvironment())
+        trainer_args["plugins"] = plugins
+
+    trainer = Trainer(
+        default_root_dir=output,
+        strategy=strategy,
+        callbacks=callbacks,
+        **trainer_args,
+    )
+    expected_ranks = trainer.num_devices * trainer.num_nodes
+    if trainer.world_size != expected_ranks:
+        raise ValueError(
+            "Prediction launcher and device counts disagree: "
+            f"{trainer.world_size} launcher ranks for "
+            f"{expected_ranks} configured workers. Check the launcher, "
+            "devices and num_nodes settings."
+        )
+    if expected_ranks > num_samples:
+        raise ValueError(
+            f"Prediction has {num_samples} records but "
+            f"{expected_ranks} workers. Set fewer devices or num_nodes so "
+            "each worker receives at least one record."
+        )
+    return trainer
+
+
 class Predict(Task):
     """A task to run model inference."""
 
@@ -229,13 +306,14 @@ class Predict(Task):
 
             # slurm
             if self.slurm:
-                self.trainer["devices"] = int(
-                    os.environ.get("SLURM_NTASKS_PER_NODE", "auto")
+                raw_ntasks = os.environ.get("SLURM_NTASKS_PER_NODE")
+                self.trainer["devices"] = (
+                    int(raw_ntasks) if raw_ntasks is not None else "auto"
                 )
                 self.trainer["num_nodes"] = int(os.environ.get("SLURM_NNODES", 1))
+                devices = self.trainer["devices"]
 
             # Set up device count early to know if model caching applies
-            strategy = "auto"
             num_devices = (
                 len(devices)
                 if isinstance(devices, (list, listconfig.ListConfig))
@@ -300,67 +378,18 @@ class Predict(Task):
                         )
                     )
 
-            if isinstance(num_devices, int) and num_devices > 1:
-                strategy = DDPStrategy()
-                if num_devices > len(self.data.predict_set):
-                    count = max(1, len(self.data.predict_set))
-                    devices = (
-                        devices[:count]
-                        if isinstance(devices, (list, listconfig.ListConfig))
-                        else count
-                    )
-                    msg = f"Fewer designs than devices. Setting devices to {devices}."
-                    print(msg)
-                    self.trainer["devices"] = devices
-
-            if (
-                not self.slurm
-                and os.environ.get("SLURM_NTASKS") == "1"
-                and self.trainer.get("num_nodes", 1) == 1
-                and not TorchElasticEnvironment.detect()
-            ):
-                # One SLURM task reserves GPUs but does not launch DDP workers.
-                # Materialize iterables once so checking cannot consume a generator.
-                plugins = self.trainer.get("plugins")
-                if plugins is None:
-                    plugins = []
-                elif isinstance(plugins, Iterable):
-                    plugins = list(plugins)
-                else:
-                    plugins = [plugins]
-                if not any(
-                    isinstance(plugin, ClusterEnvironment) for plugin in plugins
-                ):
-                    plugins.append(LightningEnvironment())
-                self.trainer["plugins"] = plugins
-
-            self.lightning_trainer = Trainer(
-                default_root_dir=self.output,
-                strategy=strategy,
-                callbacks=[self.writer]
-                + (
-                    [PipelineProgressBar()]
-                    if os.environ.get("BOLTZGEN_PIPELINE_STEP")
-                    else []
-                ),
-                **self.trainer,
+            callbacks = [self.writer] + (
+                [PipelineProgressBar()]
+                if os.environ.get("BOLTZGEN_PIPELINE_STEP")
+                else []
             )
-            expected_ranks = (
-                self.lightning_trainer.num_devices * self.lightning_trainer.num_nodes
+            self.lightning_trainer = build_predict_trainer(
+                self.trainer,
+                output=self.output,
+                callbacks=callbacks,
+                num_samples=len(self.data.predict_set),
+                slurm=self.slurm,
             )
-            if self.lightning_trainer.world_size != expected_ranks:
-                raise ValueError(
-                    "Prediction launcher and device counts disagree: "
-                    f"{self.lightning_trainer.world_size} launcher ranks for "
-                    f"{expected_ranks} configured workers. Check the launcher, "
-                    "devices and num_nodes settings."
-                )
-            if expected_ranks > len(self.data.predict_set):
-                raise ValueError(
-                    f"Prediction has {len(self.data.predict_set)} records but "
-                    f"{expected_ranks} workers. Set fewer devices or num_nodes so "
-                    "each worker receives at least one record."
-                )
             if run_prediction:
                 # Run prediction
                 self.lightning_trainer.predict(

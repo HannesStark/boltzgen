@@ -61,8 +61,10 @@ def to_mmcif(
     entity_key_to_id = {}
     entity_counter = 1
     chain_names = [re.sub(r"\d+", "", c["name"]) for c in structure.chains]
-    chain_id_pool = list(reversed(string.ascii_uppercase)) + list(
-        reversed(string.digits)
+    chain_id_pool = (
+        list(reversed(string.ascii_uppercase))
+        + list(reversed(string.digits))
+        + [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
     )
     used_names = []
     old_to_new_chainid = {}
@@ -70,7 +72,7 @@ def to_mmcif(
         old_chainid = chain["name"].item()
 
         new_chainid = re.sub(r"\d+", "", old_chainid)
-        if new_chainid in used_names:
+        if not new_chainid or new_chainid in used_names:
             # Find next unused chain ID from the pool
             for candidate in chain_id_pool:
                 if candidate not in chain_names and candidate not in used_names:
@@ -167,10 +169,14 @@ def to_mmcif(
                 atom_name = atom["name"].item()
                 element = elem_from_name(atom_name, res_name)
 
-                # Skip fake atoms
-                if not write_fake_atoms and (
-                    const.fake_element.upper() in atom_name
-                    or const.mask_element.upper() in atom_name
+                # Skip fake/mask atoms on polymer residues without colliding with real ligand atoms.
+                if (
+                    not write_fake_atoms
+                    and chain["mol_type"] != const.chain_type_ids["NONPOLYMER"]
+                    and re.fullmatch(
+                        rf"(?:{const.fake_element.upper()}|{const.mask_element.upper()})\d+",
+                        atom_name.upper(),
+                    )
                 ):
                     assert (
                         element == const.fake_element or element == const.mask_element

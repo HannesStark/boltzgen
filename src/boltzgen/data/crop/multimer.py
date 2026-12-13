@@ -114,11 +114,14 @@ def pick_interface_token(
         if not np.any(cuttoff):
             cuttoff = dists < (const.interface_cutoff + 5.0)
 
-        tokens_1 = tokens_1[np.any(cuttoff, axis=1)]
-        tokens_2 = tokens_2[np.any(cuttoff, axis=0)]
+        tokens_1_close = tokens_1[np.any(cuttoff, axis=1)]
+        tokens_2_close = tokens_2[np.any(cuttoff, axis=0)]
 
-        # Select random token
-        candidates = np.concatenate([tokens_1, tokens_2])
+        # Select random token (fall back to closest interface pair if none within expanded cutoff)
+        candidates = np.concatenate([tokens_1_close, tokens_2_close])
+        if candidates.size == 0:
+            i_min, j_min = np.unravel_index(int(np.argmin(dists)), dists.shape)
+            candidates = np.concatenate([tokens_1[i_min : i_min + 1], tokens_2[j_min : j_min + 1]])
         query = pick_random_token(candidates, random)
 
     return query
@@ -391,7 +394,7 @@ class MultimerCropper(Cropper):
             # Add new indices
             cropped.update(new_indices)
             total_atoms += new_atoms
-        return np.array(sorted(cropped))
+        return np.array(sorted(cropped), dtype=np.int64)
 
     def crop_indices(  # noqa: PLR0915
         self,

@@ -154,8 +154,13 @@ def align_peptide_sequences(sequences):
         try:
             alignment = aligner.align(sequences[0], seq)
             if alignment:
-                # Get the QUERY sequence (the different one) with gaps
-                aligned_seq = str(alignment[0].query)
+                # Project query characters onto the reference coordinate frame using
+                # the aligned gapped strings (alignment[0][0] is reference, alignment[0][1] is query).
+                ref_aln = str(alignment[0][0])
+                qry_aln = str(alignment[0][1])
+                aligned_seq = "".join(
+                    q_ch for r_ch, q_ch in zip(ref_aln, qry_aln) if r_ch != "-"
+                )
 
                 aligned_seqs.append(aligned_seq)
                 alignment_scores.append(alignment[0].score)
@@ -287,17 +292,21 @@ def cdr_logo(sequences, name):
     names = [f"seq_{i + 1}" for i in range(len(sequences))]
     temp_fasta = create_temp_fasta(sequences, names)
 
-    # Load chains using AbNumber
-    chains = []
-    for ch in Chain.from_fasta(
-        temp_fasta,
-        scheme="chothia",
-        cdr_definition="chothia",
-        as_generator=True,
-        allowed_species=["alpaca"],
-    ):
-        if ch.chain_type == "H":
-            chains.append(ch)
+    try:
+        # Load chains using AbNumber
+        chains = []
+        for ch in Chain.from_fasta(
+            temp_fasta,
+            scheme="chothia",
+            cdr_definition="chothia",
+            as_generator=True,
+            allowed_species=["alpaca"],
+        ):
+            if ch.chain_type == "H":
+                chains.append(ch)
+    finally:
+        if os.path.exists(temp_fasta):
+            os.remove(temp_fasta)
 
     # Generate composite figure
     fig, axes = plt.subplots(3, 1, figsize=(12, 8), constrained_layout=True)
@@ -345,7 +354,6 @@ def cdr_logo(sequences, name):
         bbox_to_anchor=(1.02, 0.5),
         borderaxespad=0.0,
     )
-    os.unlink(temp_fasta)
     return fig
 
 

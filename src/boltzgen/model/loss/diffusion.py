@@ -24,12 +24,9 @@ def weighted_rigid_centering(
     weights = rearrange(weights, "b n -> b n 1")
 
     # Compute weighted centroids
-    true_centroid = (true_coords * weights).sum(dim=1, keepdim=True) / weights.sum(
-        dim=1, keepdim=True
-    )
-    pred_centroid = (pred_coords * weights).sum(dim=1, keepdim=True) / weights.sum(
-        dim=1, keepdim=True
-    )
+    w_sum = weights.sum(dim=1, keepdim=True).clamp(min=1e-7)
+    true_centroid = (true_coords * weights).sum(dim=1, keepdim=True) / w_sum
+    pred_centroid = (pred_coords * weights).sum(dim=1, keepdim=True) / w_sum
 
     # Center the coordinates
     true_coords_centered = true_coords - true_centroid
@@ -54,12 +51,9 @@ def weighted_rigid_align(
     weights = (mask * weights).unsqueeze(-1)
 
     # Compute weighted centroids
-    true_centroid = (true_coords * weights).sum(dim=1, keepdim=True) / weights.sum(
-        dim=1, keepdim=True
-    )
-    pred_centroid = (pred_coords * weights).sum(dim=1, keepdim=True) / weights.sum(
-        dim=1, keepdim=True
-    )
+    w_sum = weights.sum(dim=1, keepdim=True).clamp(min=1e-7)
+    true_centroid = (true_coords * weights).sum(dim=1, keepdim=True) / w_sum
+    pred_centroid = (pred_coords * weights).sum(dim=1, keepdim=True) / w_sum
 
     # Center the coordinates
     true_coords_centered = true_coords - true_centroid
@@ -171,22 +165,27 @@ def smooth_lddt_loss(
 def compute_bond_loss(pred_atom_coords, true_coords, feats):
     bond_loss = torch.zeros(pred_atom_coords.shape[0], device=pred_atom_coords.device)
     num_bonds = torch.tensor(0, device=pred_atom_coords.device)
-    for index_batch in range(len(feats["connections_edge_index"])):
-        if feats["connections_edge_index"][index_batch].shape[1] == 0:
+    n_batch = len(feats["connections_edge_index"])
+    if n_batch == 0:
+        return bond_loss.mean(), num_bonds
+    mult = max(1, pred_atom_coords.shape[0] // n_batch)
+    for index_batch in range(n_batch):
+        edge_index = feats["connections_edge_index"][index_batch]
+        if edge_index.shape[1] == 0:
             continue
-        pred_bond_coords = pred_atom_coords[
-            :, feats["connections_edge_index"][index_batch]
-        ]
-        true_bond_coords = true_coords[
-            :, feats["connections_edge_index"][index_batch]
-        ]
+        edge_index = edge_index.to(pred_atom_coords.device, dtype=torch.long)
+        sl = slice(index_batch * mult, (index_batch + 1) * mult)
+        pred_bond_coords = pred_atom_coords[sl, edge_index]
+        true_bond_coords = true_coords[sl, edge_index]
         pred_bond_lengths = torch.linalg.norm(
             pred_bond_coords[:, 0] - pred_bond_coords[:, 1], dim=-1
         )
         true_bond_lengths = torch.linalg.norm(
             true_bond_coords[:, 0] - true_bond_coords[:, 1], dim=-1
         )
-        bond_loss += torch.sum((pred_bond_lengths - true_bond_lengths) ** 2, dim=1)
+        bond_loss[sl] += torch.sum(
+            (pred_bond_lengths - true_bond_lengths) ** 2, dim=1
+        )
         num_bonds += pred_bond_lengths.shape[1]
     if num_bonds > 0:
         bond_loss /= num_bonds

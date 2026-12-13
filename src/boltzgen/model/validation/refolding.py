@@ -202,16 +202,20 @@ class RefoldingValidator(design.DesignValidator):
         start = time.time()
         samples = []
         for n in range(n_samples):
+            id_n = batch["id"][n] if n < len(batch["id"]) else batch["id"][0]
+            dm_n = (
+                feat_masked["design_mask"][n]
+                if n < feat_masked["design_mask"].shape[0]
+                else feat_masked["design_mask"][0]
+            )
             cif_path = (
                 Path(self.design_dir)
-                / f"sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{batch['id'][n]}.cif"
+                / f"sample{n}_batch{batch_idx}_rank{model.trainer.global_rank}_{id_n}.cif"
             )
             samples.append(
                 self.analyze_task.data.predict_set.get_feat(
                     cif_path,
-                    design_mask=feat_masked["design_mask"][n]
-                    .cpu()
-                    .numpy(),
+                    design_mask=dm_n.cpu().numpy(),
                 )
             )
 
@@ -230,7 +234,15 @@ class RefoldingValidator(design.DesignValidator):
         # Failed/skipped predict_step results contain a scalar status only.
         # Let the writer count failures, then avoid analyzing missing outputs.
         if refolded.get("exception") is True or refolded.get("skip") is True:
-            self.writer.write_on_batch_end(prediction=refolded, batch=batch_gen)
+            self.writer.write_on_batch_end(
+                trainer=None,
+                pl_module=None,
+                prediction=refolded,
+                batch=batch_gen,
+                batch_indices=None,
+                batch_idx=batch_idx,
+                dataloader_idx=None,
+            )
             return
 
         # Affinity prediction

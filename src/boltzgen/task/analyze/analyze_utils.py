@@ -960,7 +960,7 @@ def _get_motif_set_cached(modality="antibody", peptide_type="linear"):
             ("MetOx", re.compile(r"M")),
             ("Hydro", re.compile(r"NP")),
             ("IntBind", re.compile(r"GPR|RGD|RYD|LDV|DGE|KGD|NGR")),
-            ("Polyreactive", re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|WxW")),
+            ("Polyreactive", re.compile(r"GGG|GG|RR|VG|VVV|WWW|YY|W.W")),
             ("AggPatch", re.compile(r"FHW")),
             ("ViscPatch", re.compile(r"HYF|HWH")),
         )

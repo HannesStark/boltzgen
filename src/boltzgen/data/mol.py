@@ -706,11 +706,34 @@ def get_chain_symmetries(cropped, backbone_only, atom14, atom37, max_n_symmetrie
         if not found:
             symmetries.append([(i, start, end, chain_in_crop[i], chain["mol_type"])])
 
-    combinations = itertools.product(*swaps)
-    # to avoid combinatorial explosion, bound the number of combinations even considered
-    combinations = list(itertools.islice(combinations, max_n_symmetries * 10))
-    # filter for all chains getting a different assignment
-    combinations = [c for c in combinations if all_different_after_swap(c)]
+    # Generate injective per-symmetry-group assignments directly via permutations
+    # so homomers with >= 6 copies are never starved by invalid Cartesian prefixes.
+    group_assignments = []
+    for sym_group in symmetries:
+        src_chains = [entry for entry in sym_group if entry[3]]
+        if not src_chains:
+            continue
+        group_perms = [
+            tuple(
+                (src[1], src[2], dst[1], dst[2], src[0], dst[0])
+                for src, dst in zip(src_chains, perm)
+            )
+            for perm in itertools.islice(
+                itertools.permutations(sym_group, len(src_chains)),
+                max_n_symmetries * 2,
+            )
+        ]
+        group_assignments.append(group_perms)
+
+    if group_assignments:
+        combinations = [
+            tuple(item for group_tuple in combo for item in group_tuple)
+            for combo in itertools.islice(
+                itertools.product(*group_assignments), max_n_symmetries * 10
+            )
+        ]
+    else:
+        combinations = []
 
     if len(combinations) > max_n_symmetries:
         combinations = random.sample(combinations, max_n_symmetries)
@@ -768,11 +791,14 @@ def get_amino_acids_symmetries(cropped, backbone_only, atom14, atom37):
         if len(symmetries) > 0:
             residue_swaps = []
             for sym in symmetries:
-                sym_new_idx = [
-                    (i + start_index_crop, j + start_index_crop) for i, j in sym
-                ]
-                residue_swaps.append(sym_new_idx)
-            swaps.append(residue_swaps)
+                # Skip sidechain swap indices that exceed truncated backbone_only atom_num.
+                if all(i < atom_num and j < atom_num for i, j in sym):
+                    sym_new_idx = [
+                        (i + start_index_crop, j + start_index_crop) for i, j in sym
+                    ]
+                    residue_swaps.append(sym_new_idx)
+            if residue_swaps:
+                swaps.append(residue_swaps)
         # start_index_crop += token["atom_num"]
         start_index_crop += atom_num
 
@@ -989,8 +1015,8 @@ def get_ligand_symmetries(cropped, symmetries, return_physical_metrics=False):
             all_aromatic_6_ring_index = np.concatenate(
                 all_aromatic_6_ring_index, axis=1
             )
-            all_planar_double_bond_index = np.empty(
-                (6, 0), dtype=np.int64
+            all_planar_double_bond_index = np.concatenate(
+                all_planar_double_bond_index, axis=1
             )
         else:
             all_edge_index = np.empty((2, 0), dtype=np.int64)

@@ -119,6 +119,7 @@ class DesignValidator(Validator):
 
         """
 
+        all_succeeded = True
         for n in range(n_samples):
             # get structure for all generated coords
             sample, native = {}, {}
@@ -263,8 +264,6 @@ class DesignValidator(Validator):
                         self.ss_metric["sheet_native"].update(
                             (dssp_native == 2).float().mean()
                         )
-
-                return True
             except Exception as e:  # noqa: BLE001
                 import traceback
 
@@ -272,7 +271,8 @@ class DesignValidator(Validator):
                 print(
                     f"Validation structure writing failed on {batch['id'][0]} with error {e}. Skipping."
                 )  # noqa: T201
-                return False
+                all_succeeded = False
+        return all_succeeded
 
     def on_epoch_end_design(self, model, logname: str = "val"):
         # Design Metrics

@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from pathlib import Path
-import random
 import re
 import warnings
 from typing import Dict, List, Optional
@@ -85,6 +84,13 @@ def collate(data: List[Dict[str, Tensor]]) -> Dict[str, Tensor]:
         The collated data.
 
     """
+    if any(d.get("exception") for d in data):
+        return {
+            "exception": [True for _ in data],
+            "id": [d.get("id") for d in data],
+            "path": [d.get("path") for d in data],
+        }
+
     # Get the keys
     keys = data[0].keys()
 
@@ -312,15 +318,16 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
                 feat["data_sample_idx"] = data_sample_idx
             return feat
         except DataFetchException:
-            idx = random.randint(0, len(self) - 1)
-            feat = self.getitem_from_paths(
-                self.metadata_paths[idx],
-                self.generated_paths[idx],
-                self.native_paths[idx],
-            )
+            # Return an explicit exception record instead of substituting another
+            # design (which corrupts cross-design metrics and crashes on multiplicity > 1).
+            err: Dict = {
+                "exception": True,
+                "id": self.generated_paths[idx].stem,
+                "path": self.generated_paths[idx],
+            }
             if self.multiplicity > 1:
-                feat["data_sample_idx"] = data_sample_idx
-            return feat
+                err["data_sample_idx"] = data_sample_idx
+            return err
 
     def get_sample(self, design_dir: Path, sample_id: Optional[str] = None) -> Dict:
         metadata_path = design_dir / f"{sample_id}.npz"
@@ -492,6 +499,12 @@ class FromGeneratedDataset(torch.utils.data.Dataset):
             structure = Structure.extract_residues(structure, residue_design_mask)
             tokenized = self.tokenizer.tokenize(structure)
             design_mask = design_mask[chain_design_mask]
+            if ss_type is not None:
+                ss_type = ss_type[chain_design_mask]
+            if binding_type is not None:
+                binding_type = binding_type[chain_design_mask]
+            if aa_constraint_mask is not None:
+                aa_constraint_mask = aa_constraint_mask[chain_design_mask]
             if symmetric_group is not None:
                 symmetric_group = symmetric_group[chain_design_mask]
             chain_design_mask = chain_design_mask[chain_design_mask]
@@ -665,7 +678,11 @@ class FromGeneratedDataModule(pl.LightningDataModule):
         self.extra_features = extra_features
         self.disulfide_prob = cfg.disulfide_prob
         self.disulfide_on = cfg.disulfide_on
-        self.design_mask_override = cfg.design_mask_override
+        self.design_mask_override = (
+            design_mask_override
+            if design_mask_override is not None
+            else cfg.design_mask_override
+        )
         self.collate = collate
         self.fail_if_no_designs = fail_if_no_designs
         self.subset_target_ids = subset_target_ids
@@ -864,19 +881,19 @@ class FromGeneratedDataModule(pl.LightningDataModule):
             msg = f"[Info] Skipped already {self.skip_existing_kind} IDs. Number of files after filtering: {len(generated_paths)}"
             print(msg)
 
-        target_ids = [
-            re.search(rf"{self.cfg.target_id_regex}", p.stem).group(1)
-            for p in generated_paths
-        ]
-        target_ids = list(set(target_ids))
+        def _extract_target_id(stem: str) -> str:
+            match = re.search(rf"{self.cfg.target_id_regex}", stem)
+            return match.group(1) if match is not None else stem
+
+        target_ids = sorted({_extract_target_id(p.stem) for p in generated_paths})
 
         if self.cfg.num_targets is not None:
             target_ids = target_ids[: self.cfg.num_targets]
+            target_id_set = set(target_ids)
             generated_paths = [
                 p
                 for p in generated_paths
-                if re.search(rf"{self.cfg.target_id_regex}", p.stem).group(1)
-                in target_ids
+                if _extract_target_id(p.stem) in target_id_set
             ]
 
         filtered_paths = []
@@ -884,8 +901,7 @@ class FromGeneratedDataModule(pl.LightningDataModule):
             paths_of_target = [
                 p
                 for p in generated_paths
-                if re.search(rf"{self.cfg.target_id_regex}", p.stem).group(1)
-                == target_id
+                if _extract_target_id(p.stem) == target_id
             ]
 
             filtered_paths.extend(paths_of_target[: self.cfg.samples_per_target])

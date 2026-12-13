@@ -785,12 +785,20 @@ class Boltz(LightningModule):
             ):
                 print("Grad is None for:", name)
 
-        if self.training_args.skip_batch_by_single_rep and self.skip_step_by_single_rep:
-            print(
-                "detected unstable magnitude of single rep. not updating model parameters."
-            )
-            self.zero_grad()
-            self.skip_step_by_single_rep = False
+        if self.training_args.skip_batch_by_single_rep:
+            should_skip = bool(self.skip_step_by_single_rep)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                flag = torch.tensor(
+                    int(should_skip), device=self.device, dtype=torch.int32
+                )
+                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+                should_skip = bool(flag.item())
+            if should_skip:
+                print(
+                    "detected unstable magnitude of single rep. not updating model parameters."
+                )
+                self.zero_grad()
+                self.skip_step_by_single_rep = False
 
     def forward(
         self,
@@ -1341,6 +1349,7 @@ class Boltz(LightningModule):
             disto_loss = 0.0
             bfactor_loss = 0.0
             res_type_loss = 0.0
+            res_type_acc = 0.0
             diffusion_loss_dict = {"loss": 0.0, "loss_breakdown": {}}
 
         if self.confidence_prediction:
@@ -1438,7 +1447,11 @@ class Boltz(LightningModule):
 
     def training_log(self):
         self.log("train/grad_norm", self.gradient_norm(self), prog_bar=False)
-        if self.confidence_prediction:
+        if (
+            self.affinity_prediction
+            and not self.affinity_ensemble
+            and hasattr(self, "affinity_module")
+        ):
             self.log(
                 "train/grad_norm_affinity_module",
                 self.gradient_norm(self.affinity_module),
@@ -1799,7 +1812,11 @@ class Boltz(LightningModule):
                 pn
                 for pn, p in self.named_parameters()
                 if p.requires_grad
-                and ("out_token_feat_update" in pn or "confidence_module" in pn)
+                and (
+                    "out_token_feat_update" in pn
+                    or "confidence_module" in pn
+                    or "affinity_module" in pn
+                )
             ]
 
         if self.training_args.get("weight_decay", 0.0) > 0:
@@ -1901,11 +1918,12 @@ class Boltz(LightningModule):
         lr = self.training_args.max_lr
         weight_decay = self.training_args.weight_decay
 
-        if "optimimzer_states" in checkpoint:
+        if "optimizer_states" in checkpoint:
             for state in checkpoint["optimizer_states"]:
                 for group in state["param_groups"]:
                     group["lr"] = lr
-                    group["weight_decay"] = weight_decay
+                    if group.get("weight_decay", 0.0) != 0.0:
+                        group["weight_decay"] = weight_decay
         if "lr_schedulers" in checkpoint:
             for scheduler in checkpoint["lr_schedulers"]:
                 scheduler["max_lr"] = lr
@@ -1935,7 +1953,7 @@ class Boltz(LightningModule):
             state_dict = checkpoint["state_dict"]
             model_state_dict = self.state_dict()
             is_changed = False
-            for k in state_dict:
+            for k in list(state_dict.keys()):
                 if k in model_state_dict:
                     if state_dict[k].shape != model_state_dict[k].shape:
                         print(
@@ -1948,6 +1966,7 @@ class Boltz(LightningModule):
                         is_changed = True
                 else:
                     print(f"Dropping parameter {k}")
+                    del state_dict[k]
                     skipped_mismatch_keys.add(k)
                     is_changed = True
 

@@ -387,7 +387,8 @@ def run_request(
             model.config.pairwise_hidden_size,
         )
     torch.manual_seed(options["seed"])
-    torch.cuda.manual_seed_all(options["seed"])
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(options["seed"])
     controller = (
         shared_execution.get("_controller")
         if shared_execution is not None
@@ -663,6 +664,9 @@ def main() -> None:
         )
     if not torch.cuda.is_available():
         raise RuntimeError("ESMFold2 scoring requires a CUDA GPU")
+    target_device = torch.device(args.device)
+    if target_device.type == "cuda":
+        torch.cuda.set_device(target_device)
     from huggingface_hub import constants, snapshot_download
 
     print(

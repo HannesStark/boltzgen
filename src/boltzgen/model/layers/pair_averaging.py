@@ -32,7 +32,7 @@ class PairWeightedAveraging(nn.Module):
         init.final_init_(self.proj_o.weight)
 
     def forward(
-        self, m: Tensor, z: Tensor, mask: Tensor, chunk_heads: False = bool
+        self, m: Tensor, z: Tensor, mask: Tensor, chunk_heads: bool = False
     ) -> torch.Tensor:
         """Forward pass.
 

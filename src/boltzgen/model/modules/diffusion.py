@@ -468,10 +468,11 @@ class AtomDiffusion(Module):
         steps = torch.arange(
             num_sampling_steps, device=self.device, dtype=torch.float32
         )
+        denom = max(1, num_sampling_steps - 1)
         sigmas = (
             self.sigma_max**inv_rho
             + steps
-            / (num_sampling_steps - 1)
+            / denom
             * (self.sigma_min**inv_rho - self.sigma_max**inv_rho)
         ) ** self.rho
 
@@ -487,7 +488,7 @@ class AtomDiffusion(Module):
         steps = torch.arange(
             num_sampling_steps, device=self.device, dtype=torch.float32
         )
-        ts = steps / (num_sampling_steps - 1)
+        ts = steps / max(1, num_sampling_steps - 1)
 
         # remap to dilate a particular interval
         def dilate(ts, start, end, dilation):
@@ -1103,7 +1104,9 @@ class AtomDiffusion(Module):
 
             if self.coordinate_augmentation_inference:
                 random_R, random_tr = compute_random_augmentation(
-                    multiplicity, device=atom_coords.device, dtype=atom_coords.dtype
+                    atom_coords.shape[0],
+                    device=atom_coords.device,
+                    dtype=atom_coords.dtype,
                 )
                 atom_coords = (
                     torch.einsum("bmd,bds->bms", atom_coords, random_R) + random_tr

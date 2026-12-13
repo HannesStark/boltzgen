@@ -35,6 +35,7 @@ import huggingface_hub.constants
 import argparse
 from dataclasses import dataclass
 import gc
+import json
 import shlex
 import subprocess
 import os
@@ -632,8 +633,8 @@ def run_command(args: argparse.Namespace) -> None:
     """
     # Validate required arguments for running from design specs
     if not args.output:
-        print("No output directory specified. Exiting.")
-        return
+        print("No output directory specified. Exiting.", file=sys.stderr)
+        sys.exit(2)
 
     from boltzgen.task.esmfold2.runtime import resolved_python_cache
 
@@ -1302,6 +1303,16 @@ class BinderDesignPipeline:
         config_args_by_step = parse_config_args(
             protocol_config, args.config, step_names
         )
+        protocol_args_by_step = {
+            step: list(values) for step, values in protocol_config.items()
+        }
+        user_config_args_by_step = parse_config_args({}, args.config, step_names)
+        enabled_steps = (
+            set(args.steps) if getattr(args, "steps", None) is not None else None
+        )
+
+        def _step_enabled(step_name: str) -> bool:
+            return enabled_steps is None or step_name in enabled_steps
 
         devices = (
             args.devices if args.devices is not None else max(1, torch.cuda.device_count())
@@ -1320,24 +1331,25 @@ class BinderDesignPipeline:
         print(f"Using diffusion batch size: {diffusion_batch_size}")
         print(f"Number of diffusion batches: {num_batches}")
 
-        # Configure design checkpoint arguments.
+        # Configure design checkpoint arguments only when design step is enabled.
         checkpoint_args = []
-        # First checkpoint is specified differently than others.
-        first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
-        checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
-        if len(args.design_checkpoints) > 1:
-            fraction_per_checkpoint = 1.0 / len(args.design_checkpoints)
-            checkpoint_args.append(
-                f"override.checkpoints.first_checkpoint_num_samples={fraction_per_checkpoint}"
-            )
-            checkpoint_args.append(
-                f"override.checkpoints.checkpoint_list=["
-                + ",".join(
-                    f"{{'checkpoint': {{'num_samples': {fraction_per_checkpoint}, 'path': '{get_artifact_path(args, checkpoint)}'}}}}"
-                    for checkpoint in args.design_checkpoints[1:]
+        if not args.only_inverse_fold and _step_enabled("design"):
+            # First checkpoint is specified differently than others.
+            first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
+            checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
+            if len(args.design_checkpoints) > 1:
+                fraction_per_checkpoint = 1.0 / len(args.design_checkpoints)
+                checkpoint_args.append(
+                    f"override.checkpoints.first_checkpoint_num_samples={fraction_per_checkpoint}"
                 )
-                + "]"
-            )
+                checkpoint_args.append(
+                    f"override.checkpoints.checkpoint_list=["
+                    + ",".join(
+                        f"{{'checkpoint': {{'num_samples': {fraction_per_checkpoint}, 'path': '{get_artifact_path(args, checkpoint)}'}}}}"
+                        for checkpoint in args.design_checkpoints[1:]
+                    )
+                    + "]"
+                )
         design_step_and_noise_scale_args = []
         if args.step_scale is not None:
             design_step_and_noise_scale_args.append(
@@ -1356,7 +1368,10 @@ class BinderDesignPipeline:
             )
 
         inverse_fold_model_args = []
-        if args.only_inverse_fold or not args.skip_inverse_folding:
+        exclude_residues = []
+        if (args.only_inverse_fold or not args.skip_inverse_folding) and _step_enabled(
+            "inverse_folding"
+        ):
             inverse_fold_avoid = (
                 args.inverse_fold_avoid
                 if args.inverse_fold_avoid is not None
@@ -1473,6 +1488,14 @@ class BinderDesignPipeline:
 
         # Folding
         input_dir = output_dir
+        folding_ckpt_args = (
+            [f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}"]
+            if _step_enabled("folding") or (
+                protocol in ["protein-anything", "protein-small_molecule"]
+                and _step_enabled("design_folding")
+            )
+            else []
+        )
         self.steps.append(
             PipelineStep(
                 name="folding",
@@ -1485,9 +1508,9 @@ class BinderDesignPipeline:
                     f"data.skip_existing={args.reuse}",
                     f"data.skip_existing_kind=folded",
                     f"override.use_kernels={use_kernels}",
-                    f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}",
                     f"data.cfg.moldir={moldir}",
                 ]
+                + folding_ckpt_args
                 + config_args_by_step["folding"],
             )
         )
@@ -1508,11 +1531,11 @@ class BinderDesignPipeline:
                         f"data.skip_existing={args.reuse}",
                         f"data.skip_existing_kind=design_folded",
                         f"override.use_kernels={use_kernels}",
-                        f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}",
                         f"data.cfg.moldir={moldir}",
                         f"writer.designfolding=True",
                         f"data.cfg.return_designfolding=True",
                     ]
+                    + folding_ckpt_args
                     + config_args_by_step["design_folding"],
                 )
             )
@@ -1520,6 +1543,11 @@ class BinderDesignPipeline:
         # Affinity
         use_affinity = protocol in ["protein-small_molecule"]
         if use_affinity:
+            affinity_ckpt_args = (
+                [f"checkpoint={get_artifact_path(args, args.affinity_checkpoint)}"]
+                if _step_enabled("affinity")
+                else []
+            )
             self.steps.append(
                 PipelineStep(
                     name="affinity",
@@ -1532,9 +1560,9 @@ class BinderDesignPipeline:
                         f"data.skip_existing={args.reuse}",
                         f"data.skip_existing_kind=affinity",
                         f"override.use_kernels={use_kernels}",
-                        f"checkpoint={get_artifact_path(args, args.affinity_checkpoint)}",
                         f"data.cfg.moldir={moldir}",
                     ]
+                    + affinity_ckpt_args
                     + config_args_by_step["affinity"],
                 )
             )
@@ -1580,8 +1608,8 @@ class BinderDesignPipeline:
         output_dir = args.output / "final_ranked_designs"
         print(f"Final ranked designs will be saved to: {output_dir}")
 
-        # Build filter arguments
-        filter_args = [
+        # Build filter arguments (precedence: base -> protocol defaults -> explicit CLI flags -> --config)
+        filter_base_args = [
             f"design_dir={input_dir}",
             f"outdir={args.output}",
             f"from_inverse_folded={not args.skip_inverse_folding}",
@@ -1590,33 +1618,39 @@ class BinderDesignPipeline:
             f"budget={args.budget}",
         ]
 
-        # Add optional filtering arguments
+        # Add explicit user CLI filtering overrides
+        filter_cli_args = []
         if args.alpha is not None:
-            filter_args.append(f"alpha={args.alpha}")
+            filter_cli_args.append(f"alpha={args.alpha}")
         if args.filter_biased is not None:
-            filter_args.append(f"filter_biased={args.filter_biased}")
+            filter_cli_args.append(f"filter_biased={args.filter_biased}")
         if args.refolding_rmsd_threshold is not None:
-            filter_args.append(
+            filter_cli_args.append(
                 f"refolding_rmsd_threshold={args.refolding_rmsd_threshold}"
             )
         if args.metrics_override is not None:
             parsed_metrics = parse_metrics_override(args.metrics_override)
             print(f"Filtering metrics override: {parsed_metrics}")
-            filter_args.append(f"metrics_override={parsed_metrics}")
+            filter_cli_args.append(f"metrics_override={json.dumps(parsed_metrics)}")
         if args.additional_filters is not None:
             parsed_filters = parse_additional_filters(args.additional_filters)
             print(f"Filtering additional filters: {parsed_filters}")
-            filter_args.append(f"additional_filters={parsed_filters}")
+            filter_cli_args.append(f"additional_filters={json.dumps(parsed_filters)}")
         if args.size_buckets is not None:
             parsed_size_buckets = parse_size_buckets(args.size_buckets)
             print(f"Filtering size buckets: {parsed_size_buckets}")
-            filter_args.append(f"size_buckets={parsed_size_buckets}")
+            filter_cli_args.append(f"size_buckets={json.dumps(parsed_size_buckets)}")
 
         self.steps.append(
             PipelineStep(
                 name="filtering",
                 config_path=args.config_dir / "filtering.yaml",
-                args=filter_args + config_args_by_step["filtering"],
+                args=(
+                    filter_base_args
+                    + protocol_args_by_step.get("filtering", [])
+                    + filter_cli_args
+                    + user_config_args_by_step["filtering"]
+                ),
             )
         )
 
