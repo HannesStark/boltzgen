@@ -106,18 +106,29 @@ def fused_proj_z(
         bm = 32 if (C >= 256 and detect_gpu_profile(z.device).low_smem) else 64
     out = torch.empty((B, H, N, N2), dtype=torch.float32, device=z.device)
     M = N * N2
+    if B == 0 or M == 0:
+        return out
     w32 = (
         lin.weight
         if (lin.weight.dtype == torch.float32 and lin.weight.is_contiguous())
         else lin.weight.float().contiguous()
     )
-    lw = ln.weight if ln.weight.dtype == torch.float32 else ln.weight.float()
-    lb = ln.bias if ln.bias.dtype == torch.float32 else ln.bias.float()
+    lw = (
+        ln.weight
+        if (ln.weight.dtype == torch.float32 and ln.weight.is_contiguous())
+        else ln.weight.float().contiguous()
+    )
+    lb = (
+        ln.bias
+        if (ln.bias.dtype == torch.float32 and ln.bias.is_contiguous())
+        else ln.bias.float().contiguous()
+    )
     eps = float(ln.eps)
     grid = (triton.cdiv(M, bm),)
-    for b in range(B):
-        zb = z[b]
-        if not (zb.stride(-1) == 1 and zb.stride(1) == C and zb.stride(0) == N2 * C):
-            zb = zb.contiguous()
-        _pb_kernel[grid](zb, lw, lb, w32, out[b], M, C, eps, C=C, H=H, BM=bm, num_warps=4)
+    with torch.cuda.device(z.device):
+        for b in range(B):
+            zb = z[b]
+            if not (zb.stride(-1) == 1 and zb.stride(1) == C and zb.stride(0) == N2 * C):
+                zb = zb.contiguous()
+            _pb_kernel[grid](zb, lw, lb, w32, out[b], M, C, eps, C=C, H=H, BM=bm, num_warps=4)
     return out

@@ -710,11 +710,15 @@ class AtomDiffusion(Module):
             shape = (*atom_mask_m.shape, 3)
             Bm, M, _ = shape
             atom_mask_3d = atom_mask_m.unsqueeze(-1).contiguous()
-            inv_mask_sum = (1.0 / atom_mask_3d.sum(dim=1, keepdim=True)).contiguous()
+            mask_sum = atom_mask_3d.sum(dim=1, keepdim=True)
             align_weights_3d = (atom_mask_m * atom_mask_m).unsqueeze(-1).contiguous()
-            inv_align_w_sum = (
-                1.0 / align_weights_3d.sum(dim=1, keepdim=True)
-            ).contiguous()
+            align_w_sum = align_weights_3d.sum(dim=1, keepdim=True)
+            if not bool((mask_sum > 0).all().item()) or not bool(
+                (align_w_sum > 0).all().item()
+            ):
+                return None
+            inv_mask_sum = (1.0 / mask_sum).contiguous()
+            inv_align_w_sum = (1.0 / align_w_sum).contiguous()
 
             # Precompute step-invariant SingleConditioning prefix once on B=1.
             with torch.no_grad():

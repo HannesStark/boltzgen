@@ -521,12 +521,18 @@ def _mm(
         if out_dtype == torch.bfloat16:
             return torch.mm(x, w.w16.t())
         return torch.mm(x, w.w16.t(), out_dtype=torch.float32)
-    prev = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = prec == "tf32"
+    target = "high" if prec == "tf32" else "highest"
+    prev = torch.get_float32_matmul_precision()
+    changed = (target == "highest" and prev != "highest") or (
+        target == "high" and prev == "highest"
+    )
+    if changed:
+        torch.set_float32_matmul_precision(target)
     try:
         y = torch.mm(x if x.dtype == torch.float32 else x.float(), w.w32.t())
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
+        if changed:
+            torch.set_float32_matmul_precision(prev)
     return y if out_dtype == torch.float32 else y.to(out_dtype)
 
 
@@ -589,16 +595,13 @@ def _choose_prec(device: torch.device) -> str:
     return detect_gpu_profile(device).diffusion_prec
 
 
-def _dit_weight_version(tt: torch.nn.Module) -> tuple:
-    return tuple(
-        (
-            p.data_ptr(),
-            -1 if p.is_inference() else p._version,
-            p.dtype,
-            p.device,
-        )
-        for p in tt.parameters()
-    )
+def _dit_weight_version(tt: torch.nn.Module) -> Optional[tuple]:
+    entries = []
+    for p in tt.parameters():
+        if p.is_inference():
+            return None
+        entries.append((p.data_ptr(), p._version, p.dtype, p.device))
+    return tuple(entries)
 
 
 def get_packed_dit_weights(
@@ -609,7 +612,8 @@ def get_packed_dit_weights(
     prec = prec if prec is not None else _choose_prec(device)
     ver = _dit_weight_version(tt)
     if (
-        cached is not None
+        ver is not None
+        and cached is not None
         and cached.device == device
         and cached.prec == prec
         and cached.ver == ver
@@ -705,9 +709,10 @@ def get_packed_dit_weights(
         bog_t=bog_t,
         w_cs=w_cs,
         w_og=w_og,
-        ver=ver,
+        ver=ver if ver is not None else (),
     )
-    tt._fast_dit_weights = packed
+    if ver is not None:
+        tt._fast_dit_weights = packed
     return packed
 
 
@@ -755,6 +760,18 @@ def fused_dit_forward(
     When ``s_to_a`` (same batch shape as ``s``) is supplied, fuses ``a + s_to_a``
     into the layer-0 AdaLN kernel.
     """
+    with torch.cuda.device(a.device):
+        return _fused_dit_forward_impl(weights, a, s, pb, s_to_a=s_to_a)
+
+
+def _fused_dit_forward_impl(
+    weights: PackedDiTWeights,
+    a: torch.Tensor,
+    s: torch.Tensor,
+    pb: torch.Tensor,
+    *,
+    s_to_a: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     Bm, N, D = a.shape
     Bs = int(s.shape[0])
     cmult = Bm // Bs

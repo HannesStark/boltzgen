@@ -332,7 +332,11 @@ class TemplateModule(nn.Module):
     ) -> dict:
         """Compute recycle-invariant template features once before the recycle loop."""
         template_mask = feats["template_mask"].any(dim=2).float()
-        if not self.training and not bool(template_mask.any().item()):
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and not bool(template_mask.any().item())
+        ):
             return {"empty": True}
 
         res_type = feats["template_restype"]
@@ -789,7 +793,9 @@ class MSALayer(nn.Module):
                 m, z, token_mask, chunk_heads_pwa
             )
         else:
-            m = m + self.pair_weighted_averaging(m, z, token_mask, chunk_heads_pwa)
+            m = m + self.pair_weighted_averaging(
+                m, z, token_mask, chunk_heads_pwa
+            ).float()
         m = m + self.msa_transition(m, chunk_size_transition_msa)
 
         z = z + self.outer_product_mean(m, msa_mask, chunk_size_outer_product)

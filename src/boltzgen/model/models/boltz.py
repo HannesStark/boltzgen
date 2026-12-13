@@ -600,6 +600,8 @@ class Boltz(LightningModule):
         )
         with pl_legacy_patch():
             if can_mmap:
+                import pickle
+
                 try:
                     checkpoint = torch.load(
                         checkpoint_path,
@@ -607,7 +609,7 @@ class Boltz(LightningModule):
                         weights_only=weights_only,
                         mmap=True,
                     )
-                except (RuntimeError, TypeError, OSError):
+                except (RuntimeError, TypeError, OSError, pickle.UnpicklingError):
                     checkpoint = pl_load(
                         checkpoint_path,
                         map_location=resolved_map,
@@ -921,6 +923,7 @@ class Boltz(LightningModule):
                             pair_mask=pair_mask,
                             use_kernels=self.use_kernels,
                         )
+                del precomputed_td, precomputed_tmpl, precomputed_msa
 
             if not self.inverse_fold:
                 pdistogram = self.distogram_module(z)

@@ -353,35 +353,48 @@ def compute_ptms(logits, x_preds, feats, multiplicity):
     bm_count = x_preds.shape[0]
     interact_mask = torch.zeros(
         (bm_count, feats["design_mask"].shape[1]),
-        dtype=feats["design_mask"].dtype,
+        dtype=torch.bool,
         device=x_preds.device,
     )
     if (
         is_chain_design_token.sum() > 0
         and (1 - is_chain_design_token.int()).sum() > 0
     ):
+        mm_dtype = torch.bfloat16 if x_preds.is_cuda else torch.float32
         atom_chain_design_mask = (
             torch.bmm(
-                feats["atom_to_token"].bfloat16(),
-                feats["chain_design_mask"].bfloat16().unsqueeze(-1),
+                feats["atom_to_token"].to(mm_dtype),
+                feats["chain_design_mask"].to(mm_dtype).unsqueeze(-1),
             )
             .squeeze(-1)
             .bool()
         )
+        atom_valid_mask = feats["atom_to_token"].any(dim=-1)
+        if "atom_pad_mask" in feats:
+            atom_valid_mask = atom_valid_mask & feats["atom_pad_mask"].bool()
         index = torch.argmax(feats["atom_to_token"].int(), dim=-1)
         for sample_idx in range(bm_count):
             src_b = sample_idx // multiplicity
-            mask_b = atom_chain_design_mask[src_b]
-            x_target = x_pred_half[sample_idx][~mask_b]
-            x_design = x_pred_half[sample_idx][mask_b]
+            valid_b = atom_valid_mask[src_b]
+            design_b = atom_chain_design_mask[src_b] & valid_b
+            target_b = (~atom_chain_design_mask[src_b]) & valid_b
+            x_target = x_pred_half[sample_idx][target_b]
+            x_design = x_pred_half[sample_idx][design_b]
             if x_target.numel() == 0 or x_design.numel() == 0:
                 continue
             dists = torch.cdist(x_target, x_design)
-            atom_interact_mask = torch.zeros_like(mask_b)
-            atom_interact_mask[mask_b] = dists.min(0)[0] < 8
-            interact_mask[sample_idx].scatter_(
-                dim=0, index=index[src_b], src=atom_interact_mask
+            design_contacts = (dists.min(0)[0] < 8).to(torch.uint8)
+            token_contacts = torch.zeros(
+                interact_mask.shape[1], dtype=torch.uint8, device=x_preds.device
             )
+            token_contacts.scatter_reduce_(
+                dim=0,
+                index=index[src_b][design_b],
+                src=design_contacts,
+                reduce="amax",
+                include_self=True,
+            )
+            interact_mask[sample_idx] = token_contacts.bool()
 
     # Compute interface interaction pTM values: iipTM
     # Any ptm of the design that is interacting with the target to anything in the target

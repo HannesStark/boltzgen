@@ -99,20 +99,9 @@ class DiffusionConditioning(Module):
         dev = layers[0][1].weight.device
         if layers[0][1].weight.dtype == torch.float64:
             return None
-        ver = tuple(
-            (
-                seq[0].weight.data_ptr(),
-                -1 if seq[0].weight.is_inference() else seq[0].weight._version,
-                seq[0].weight.dtype,
-                seq[0].bias.data_ptr(),
-                -1 if seq[0].bias.is_inference() else seq[0].bias._version,
-                seq[0].bias.dtype,
-                seq[1].weight.data_ptr(),
-                -1 if seq[1].weight.is_inference() else seq[1].weight._version,
-                seq[1].weight.dtype,
-            )
-            for seq in layers
-            if (
+        ver_entries = []
+        for seq in layers:
+            if not (
                 isinstance(seq, nn.Sequential)
                 and len(seq) == 2
                 and isinstance(seq[0], nn.LayerNorm)
@@ -120,10 +109,29 @@ class DiffusionConditioning(Module):
                 and seq[0].weight is not None
                 and seq[0].bias is not None
                 and seq[1].bias is None
+            ):
+                return None
+            if (
+                seq[0].weight.is_inference()
+                or seq[0].bias.is_inference()
+                or seq[1].weight.is_inference()
+            ):
+                # Unversioned inference tensors cannot safely invalidate in-place mutations.
+                return None
+            ver_entries.append(
+                (
+                    seq[0].weight.data_ptr(),
+                    seq[0].weight._version,
+                    seq[0].weight.dtype,
+                    seq[0].bias.data_ptr(),
+                    seq[0].bias._version,
+                    seq[0].bias.dtype,
+                    seq[1].weight.data_ptr(),
+                    seq[1].weight._version,
+                    seq[1].weight.dtype,
+                )
             )
-        )
-        if len(ver) != len(layers):
-            return None
+        ver = tuple(ver_entries)
         cached = self._folded_proj_cache.get(name)
         if cached is not None and cached["device"] == dev and cached["ver"] == ver:
             return cached

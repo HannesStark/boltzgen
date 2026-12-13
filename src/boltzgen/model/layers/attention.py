@@ -137,7 +137,17 @@ class AttentionPairBias(nn.Module):
             )
 
             if fused_proj_z_supported(z, self.proj_z[0], self.proj_z[1]):
-                bias = fused_proj_z(z, self.proj_z[0], self.proj_z[1])
+                try:
+                    bias = fused_proj_z(z, self.proj_z[0], self.proj_z[1])
+                except Exception as exc:  # noqa: BLE001
+                    if (
+                        isinstance(
+                            exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError)
+                        )
+                        or "out of memory" in str(exc).lower()
+                    ):
+                        raise
+                    bias = _fallback_proj_z(z)
             else:
                 bias = _fallback_proj_z(z)
         else:

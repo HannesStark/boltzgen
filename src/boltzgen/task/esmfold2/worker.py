@@ -388,13 +388,34 @@ def run_request(
         )
     torch.manual_seed(options["seed"])
     torch.cuda.manual_seed_all(options["seed"])
+    controller = (
+        shared_execution.get("_controller")
+        if shared_execution is not None
+        else None
+    )
     # Move only the 5 token tensors needed by ESMC instead of the entire
     # uncropped feature dict (avoids copying O(L_full^2) and full-atom tensors).
-    full_lm_inputs = {
-        k: full[k].to(device, non_blocking=True) for k in _LM_FEATURE_KEYS
-    }
+    transfer_oom = False
+    try:
+        full_lm_inputs = {
+            k: full[k].to(device, non_blocking=True) for k in _LM_FEATURE_KEYS
+        }
+        cropped = {k: v.to(device, non_blocking=True) for k, v in cropped_cpu.items()}
+    except torch.cuda.OutOfMemoryError:
+        if controller is None or not controller.graphs:
+            raise
+        transfer_oom = True
+    if transfer_oom:
+        controller.graphs.clear()
+        controller.masks.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        full_lm_inputs = {
+            k: full[k].to(device, non_blocking=True) for k in _LM_FEATURE_KEYS
+        }
+        cropped = {k: v.to(device, non_blocking=True) for k, v in cropped_cpu.items()}
     del full
-    cropped = {k: v.to(device, non_blocking=True) for k, v in cropped_cpu.items()}
     # Keep lightweight host arrays needed for artifact writing without GPU D2H stalls.
     atom_mask_np = cropped_cpu["atom_attention_mask"][0].bool().numpy()
     atom_names_host = cropped_cpu["ref_atom_name_chars"][0].tolist()
@@ -406,11 +427,6 @@ def run_request(
     # outer autocast would also change the diffusion/confidence heads' precision.
     with torch.inference_mode():
         lm_oom_retry = False
-        controller = (
-            shared_execution.get("_controller")
-            if shared_execution is not None
-            else None
-        )
         try:
             full_lm = model._compute_lm_hidden_states(
                 full_lm_inputs["input_ids"],

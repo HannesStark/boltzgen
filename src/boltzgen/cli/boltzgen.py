@@ -885,6 +885,7 @@ def _predict_step_cache_key(config: omegaconf.DictConfig):
         return None
     from boltzgen.task.predict.predict import predict_model_cache_key
 
+    trainer_cfg = config.get("trainer") or {}
     return predict_model_cache_key(
         checkpoint=str(checkpoint),
         use_ema=bool(config.get("use_ema", False)),
@@ -894,7 +895,54 @@ def _predict_step_cache_key(config: omegaconf.DictConfig):
         compile_pairformer=bool(config.get("compile_pairformer", False)),
         compile_structure=bool(config.get("compile_structure", False)),
         override=override,
+        trainer_precision=trainer_cfg.get("precision"),
+        trainer_accelerator=trainer_cfg.get("accelerator"),
     )
+
+
+def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
+    """Return True when nvidia-smi reports a visible GPU under ``threshold_gib`` VRAM.
+
+    Uses ``nvidia-smi`` instead of ``torch.cuda`` so the parent CLI process does
+    not initialize a CUDA primary context before spawning an isolated GPU worker
+    such as ``esmfold2_scoring``.
+    """
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    mibs: List[float] = []
+    for line in out.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        try:
+            mibs.append(float(token))
+        except ValueError:
+            continue
+    if not mibs:
+        return False
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if visible:
+        selected = []
+        for part in visible.split(","):
+            part = part.strip()
+            if part.isdigit():
+                idx = int(part)
+                if 0 <= idx < len(mibs):
+                    selected.append(mibs[idx])
+        if selected:
+            mibs = selected
+    return min(mibs) < threshold_gib * 1024.0
 
 
 def execute_command(args: argparse.Namespace) -> None:
@@ -972,18 +1020,31 @@ def execute_command(args: argparse.Namespace) -> None:
     )
 
     subprocess_mode = getattr(args, "subprocess", None)
+    esmfold2_indices = [
+        i for i, (name, _) in enumerate(resolved_steps) if name == "esmfold2_scoring"
+    ]
+    last_esmfold2_idx = esmfold2_indices[-1] if esmfold2_indices else -1
+    avoid_parent_cuda_before_esmfold2 = (
+        subprocess_mode is None
+        and last_esmfold2_idx > 0
+        and _low_vram_gpu_detected()
+    )
     loaded_configs: List[Optional[omegaconf.DictConfig]] = [
         omegaconf.OmegaConf.load(config_path) if subprocess_mode is not True else None
         for _, config_path in resolved_steps
     ]
     step_cache_keys = [
         _predict_step_cache_key(cfg)
-        if cfg is not None and (subprocess_mode is False or _can_run_in_process(cfg))
+        if cfg is not None
+        and not (avoid_parent_cuda_before_esmfold2 and idx0 < last_esmfold2_idx)
+        and (subprocess_mode is False or _can_run_in_process(cfg))
         else None
-        for cfg in loaded_configs
+        for idx0, cfg in enumerate(loaded_configs)
     ]
 
     total_steps = len(resolved_steps)
+    prev_progress = os.environ.get("BOLTZGEN_PIPELINE_PROGRESS")
+    prev_step = os.environ.get("BOLTZGEN_PIPELINE_STEP")
     try:
         with predict_model_cache():
             for idx0, (step_name, config_path) in enumerate(resolved_steps):
@@ -1003,7 +1064,10 @@ def execute_command(args: argparse.Namespace) -> None:
                     else (
                         False
                         if subprocess_mode is False
-                        else not _can_run_in_process(cfg)
+                        else (
+                            (avoid_parent_cuda_before_esmfold2 and idx0 < last_esmfold2_idx)
+                            or not _can_run_in_process(cfg)
+                        )
                     )
                 )
 
@@ -1060,10 +1124,14 @@ def execute_command(args: argparse.Namespace) -> None:
                     f"✓ Step {step_name} completed successfully in {elapsed:.1f}s"
                 )
     finally:
-        if "BOLTZGEN_PIPELINE_PROGRESS" in os.environ:
-            del os.environ["BOLTZGEN_PIPELINE_PROGRESS"]
-        if "BOLTZGEN_PIPELINE_STEP" in os.environ:
-            del os.environ["BOLTZGEN_PIPELINE_STEP"]
+        if prev_progress is None:
+            os.environ.pop("BOLTZGEN_PIPELINE_PROGRESS", None)
+        else:
+            os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = prev_progress
+        if prev_step is None:
+            os.environ.pop("BOLTZGEN_PIPELINE_STEP", None)
+        else:
+            os.environ["BOLTZGEN_PIPELINE_STEP"] = prev_step
 
 
 #### Pipeline implementation ####

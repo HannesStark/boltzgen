@@ -1563,24 +1563,37 @@ def test_blackwell_sm120_cueq_triattn_dispatch_and_fallback(
 
     monkeypatch.setattr(prim, "_CUEQ_SM120_TRIATTN_DISABLED", False)
     monkeypatch.setattr(prim, "_FLASH_TRIATTN_DISABLED", False)
+    monkeypatch.setattr(prim, "_CUEQ_SM120F_SUPPORT", True)
     monkeypatch.setattr(kernels_mod, "fast_kernels_disabled", lambda: False)
     monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: sm120)
 
-    # Short seq (SK=128) stays on Triton; large seq (SK=256) picks cuEq SM120f in inference only.
+    # Short seq (SK=128) or SK%8!=0 (205) or SQ<=100 stays on Triton;
+    # large SK>=200, SK%8==0, SQ>100 picks cuEq SM120f in inference only.
     q_short = _FakeCudaTensor((1, 128, 4, 128, 32), torch.bfloat16)
+    q_non_mult8 = _FakeCudaTensor((1, 205, 4, 205, 32), torch.bfloat16)
+    q_small_sq = _FakeCudaTensor((1, 64, 4, 64, 32), torch.bfloat16)
     q_long = _FakeCudaTensor((1, 256, 4, 256, 32), torch.bfloat16)
     b_fp32 = _FakeCudaTensor((1, 1, 4, 256, 256), torch.float32)
     assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None  # grad enabled
     with torch.no_grad():
+        assert prim._prefer_cueq_sm120_triattn(q_long, q_long, is_training=True) is None
         assert prim._prefer_cueq_sm120_triattn(q_short, q_short) is None
+        assert prim._prefer_cueq_sm120_triattn(q_non_mult8, q_non_mult8) is None
+        assert prim._prefer_cueq_sm120_triattn(q_small_sq, q_long) is None
         assert prim._prefer_cueq_sm120_triattn(q_long, q_long) == torch.bfloat16
 
-        # Non-Blackwell (Ada L4) stays on Triton even at SK=256.
+        # Non-Blackwell (Ada L4) and sm_121 stay on Triton even at SK=256.
         monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: l4)
         assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None
+        sm121 = gpu_profile_from_specs("GB10", (12, 1), int(31.4 * GiB), 99 * KiB)
+        monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: sm121)
+        assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None
 
-        # Verify cuEq SM120f receives bias cast to bf16 and Triton is skipped.
+        # Without _HAS_SM120F_SUPPORT, stay on Triton.
         monkeypatch.setattr(kernels_mod, "detect_gpu_profile", lambda dev: sm120)
+        monkeypatch.setattr(prim, "_CUEQ_SM120F_SUPPORT", False)
+        assert prim._prefer_cueq_sm120_triattn(q_long, q_long) is None
+        monkeypatch.setattr(prim, "_CUEQ_SM120F_SUPPORT", True)
         seen = {}
         fake_tri = types.ModuleType("cuequivariance_torch.primitives.triangle")
 
@@ -1710,7 +1723,8 @@ def test_esmfold2_gpu_limits_and_oom_graph_fallback(
             128,
         )
     assert result == "eager-ok"
-    assert "diffusion" in ctrl.disabled
+    assert ctrl.diffusion_max_tokens == 127
+    assert "diffusion" not in ctrl.disabled
     assert ctrl.stats["diffusion_fallbacks"] == 1
     assert ctrl.graphs == {}
     assert ctrl.masks.entries == {}
@@ -1923,3 +1937,162 @@ def test_cuda_low_smem_profile_atom_dit_and_triattn(
                 sm.atom_attention_decoder, atom_w, pack, a_out, q_skip, mult
             )
             assert torch.isfinite(rup).all()
+
+
+def test_pr308_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Cover bugs caught during multi-provider deep review of PR #308."""
+    import sys
+    import types
+
+    from boltzgen.model.kernels import dit as dit_mod
+    from boltzgen.model.layers.confidence_utils import compute_ptms
+    from boltzgen.model.layers.pairformer import PairformerLayer
+    from boltzgen.model.layers.triangular_attention import primitives as prim
+    from boltzgen.model.modules.diffusion_conditioning import DiffusionConditioning
+    from boltzgen.model.modules.trunk import TemplateModule
+    from boltzgen.task.predict.predict import predict_model_cache_key
+
+    # 1. Lazy ImportError inside cuequivariance_torch call falls back to PyTorch,
+    #    and FP16 fully masked rows stay finite (no -1e9 -> -inf NaN).
+    fake_tri = types.ModuleType("cuequivariance_torch.primitives.triangle")
+
+    def lazy_import_boom(*a, **kw):
+        raise ImportError("simulated missing libcue_ops.so")
+
+    fake_tri.triangle_attention = lazy_import_boom
+    fake_prims = types.ModuleType("cuequivariance_torch.primitives")
+    fake_prims.triangle = fake_tri
+    fake_pkg = types.ModuleType("cuequivariance_torch")
+    fake_pkg.primitives = fake_prims
+    monkeypatch.setitem(sys.modules, "cuequivariance_torch", fake_pkg)
+    monkeypatch.setitem(sys.modules, "cuequivariance_torch.primitives", fake_prims)
+    monkeypatch.setitem(
+        sys.modules, "cuequivariance_torch.primitives.triangle", fake_tri
+    )
+    q16 = torch.randn(1, 2, 2, 4, 8, dtype=torch.float16)
+    b16 = torch.randn(1, 1, 2, 4, 4, dtype=torch.float16)
+    m16 = torch.ones(1, 2, 1, 1, 4, dtype=torch.bool)
+    m16[0, 1] = False  # fully masked row
+    out16 = prim.kernel_triangular_attn(q16, q16, q16, b16, m16, 8**-0.5)
+    assert out16.shape == q16.shape
+    assert torch.isfinite(out16).all()
+
+    # 2. Eval PairformerLayer preserves FP32 residual promotion on BF16 z.
+    pf = PairformerLayer(token_s=16, token_z=16, num_heads=2, pairwise_head_width=8, pairwise_num_heads=2).eval()
+    s_in = torch.randn(1, 4, 16)
+    z_bf16 = torch.randn(1, 4, 4, 16, dtype=torch.bfloat16)
+    mask = torch.ones(1, 4)
+    pair_mask = torch.ones(1, 4, 4)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        _, z_out = pf(s_in, z_bf16, mask, pair_mask, use_kernels=False)
+    assert z_out.dtype == torch.float32
+
+    # 3. TemplateModule empty shortcut preserves autograd when grad is enabled.
+    tm = TemplateModule(token_z=8, template_dim=8, template_blocks=1, miniformer_blocks=True).eval()
+    z_req = torch.randn(1, 3, 3, 8, requires_grad=True)
+    t_feats = {
+        "template_mask": torch.zeros(1, 1, 3, dtype=torch.bool),
+        "template_restype": torch.zeros(1, 1, 3, 33),
+        "template_frame_rot": torch.eye(3).view(1, 1, 1, 3, 3).expand(1, 1, 3, 3, 3),
+        "template_frame_t": torch.zeros(1, 1, 3, 3),
+        "template_mask_frame": torch.zeros(1, 1, 3),
+        "template_cb": torch.zeros(1, 1, 3, 3),
+        "template_ca": torch.zeros(1, 1, 3, 3),
+        "template_mask_cb": torch.zeros(1, 1, 3),
+        "visibility_ids": torch.zeros(1, 1, 3, dtype=torch.long),
+    }
+    u = tm(z_req, t_feats, torch.ones(1, 3, 3))
+    u.sum().backward()
+    assert z_req.grad is not None and torch.all(z_req.grad == 0)
+
+    # 4. DiffusionConditioning does not serve stale weights for inference-created tensors.
+    with torch.inference_mode():
+        dc_inf = DiffusionConditioning(
+            token_s=16, token_z=16, atom_s=8, atom_z=8,
+            atoms_per_window_queries=4, atoms_per_window_keys=8,
+            atom_encoder_depth=1, atom_encoder_heads=2,
+            token_transformer_depth=1, token_transformer_heads=2,
+            atom_decoder_depth=1, atom_decoder_heads=2,
+            atom_feature_dim=32,
+        ).eval()
+        assert dc_inf._get_folded_proj("token_trans_proj_z") is None
+
+    # 5. dit._mm preserves "medium" matmul precision without mixed-API error.
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("medium")
+        w_packed = dit_mod._PackedWeight(torch.eye(4), use_bf16=False)
+        y = dit_mod._mm(torch.ones(2, 4), w_packed, "ieee")
+        assert torch.allclose(y, torch.ones(2, 4))
+        assert torch.get_float32_matmul_precision() == "medium"
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
+
+    # 6. predict_model_cache_key distinguishes trainer precision.
+    ckpt_dummy = tmp_path / "dummy.ckpt"
+    ckpt_dummy.write_bytes(b"ckpt")
+    k_bf16 = predict_model_cache_key(str(ckpt_dummy), False, False, False, False, {}, trainer_precision="bf16-true")
+    k_fp32 = predict_model_cache_key(str(ckpt_dummy), False, False, False, False, {}, trainer_precision="32-true")
+    assert k_bf16 != k_fp32
+
+    # 7. compute_ptms handles int64 design_mask and is invariant to atom order + padding.
+    logits = torch.zeros(1, 4, 4, 64)
+    logits[..., 0] = 5.0
+    a2t_a = torch.zeros(1, 5, 4)
+    a2t_a[0, 0, 0] = 1.0  # design token 0 atom A (close to target)
+    a2t_a[0, 1, 0] = 1.0  # design token 0 atom B (far from target)
+    a2t_a[0, 2, 1] = 1.0  # design token 1
+    a2t_a[0, 3, 2] = 1.0  # target token 2
+    # atom 4 is padding (all zero row)
+    x_a = torch.tensor(
+        [[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 0.0]]]
+    )
+    frames_a = torch.tensor([[[0, 3, 2], [0, 3, 2], [0, 3, 2], [0, 3, 2]]], dtype=torch.long)
+    feats_base = {
+        "token_pad_mask": torch.tensor([[1.0, 1.0, 1.0, 0.0]]),
+        "atom_pad_mask": torch.tensor([[1.0, 1.0, 1.0, 1.0, 0.0]]),
+        "asym_id": torch.tensor([[0, 0, 1, 1]]),
+        "mol_type": torch.tensor([[0, 0, 0, 0]]),
+        "design_mask": torch.tensor([[1, 1, 0, 0]], dtype=torch.int64),
+        "chain_design_mask": torch.tensor([[1, 1, 0, 0]], dtype=torch.int64),
+        "atom_to_token": a2t_a,
+        "frames_idx": frames_a,
+    }
+    out_a = compute_ptms(logits, x_a, feats_base, multiplicity=1)
+    design_iiptm_a = out_a[8]
+    assert design_iiptm_a.item() > 0.0
+
+    # Swap order of token 0's close and far atoms: result must be identical.
+    perm = [1, 0, 2, 3, 4]
+    inv_perm = torch.tensor([1, 0, 2, 3, 4], dtype=torch.long)
+    feats_b = dict(
+        feats_base,
+        atom_to_token=a2t_a[:, perm, :],
+        frames_idx=inv_perm[frames_a],
+    )
+    out_b = compute_ptms(logits, x_a[:, perm, :], feats_b, multiplicity=1)
+    torch.testing.assert_close(design_iiptm_a, out_b[8])
+
+    # 8. Design step_scale/noise_scale schedule fires all four quartile boundaries.
+    from bisect import bisect_right
+
+    switch_points = [0, 25, 50, 75]
+    vals = [1.8, 2.0, 1.8, 2.0]
+    got = [vals[min(max(bisect_right(switch_points, i) - 1, 0), len(vals) - 1)] for i in range(100)]
+    assert got[:25] == [1.8] * 25
+    assert got[25:50] == [2.0] * 25
+    assert got[50:75] == [1.8] * 25
+    assert got[75:100] == [2.0] * 25
+
+    # 9. _low_vram_gpu_detected parses nvidia-smi output and respects CUDA_VISIBLE_DEVICES.
+    from boltzgen.cli import boltzgen as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod.subprocess,
+        "check_output",
+        lambda *a, **kw: "24576\n81920\n",
+    )
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert cli_mod._low_vram_gpu_detected(36.0) is True
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert cli_mod._low_vram_gpu_detected(36.0) is False

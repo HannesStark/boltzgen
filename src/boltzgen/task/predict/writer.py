@@ -386,6 +386,7 @@ class DesignWriter(BasePredictionWriter):
                     except OSError:
                         pass
                 tmp_path = None
+                st = None
                 try:
                     with tempfile.NamedTemporaryFile(
                         dir=self.mol_dir,
@@ -395,12 +396,13 @@ class DesignWriter(BasePredictionWriter):
                     ) as f:
                         tmp_path = Path(f.name)
                         f.write(mol_bytes)
+                        f.flush()
+                        st = os.fstat(f.fileno())
                     os.replace(tmp_path, mol_path)
                     tmp_path = None
                 finally:
                     if tmp_path is not None:
                         tmp_path.unlink(missing_ok=True)
-                st = mol_path.stat()
                 self._written_extra_mols[k] = (
                     mol_bytes,
                     (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns),

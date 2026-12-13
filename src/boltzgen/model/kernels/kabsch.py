@@ -257,7 +257,7 @@ if triton_available():
 
 
 def kabsch_supported(device: torch.device) -> bool:
-    return supports_triton_cuda(device, min_cc=7)
+    return supports_triton_cuda(device, min_cc=8)
 
 
 def kabsch_rotation_device(
@@ -271,9 +271,10 @@ def kabsch_rotation_device(
     ``cov32`` must be contiguous ``[B, 3, 3]`` float32 on CUDA.
     """
     cov32 = cov32.contiguous()
-    _kabsch3_kernel[(int(cov32.shape[0]),)](
-        cov32, r_out, det_out, smin_out, NSWEEP=8, num_warps=1
-    )
+    with torch.cuda.device(cov32.device):
+        _kabsch3_kernel[(int(cov32.shape[0]),)](
+            cov32, r_out, det_out, smin_out, NSWEEP=8, num_warps=1
+        )
 
 
 def weighted_rigid_align_fast(

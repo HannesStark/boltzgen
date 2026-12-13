@@ -46,6 +46,8 @@ def predict_model_cache_key(
     compile_pairformer: bool,
     compile_structure: bool,
     override: Optional[dict],
+    trainer_precision: Optional[object] = None,
+    trainer_accelerator: Optional[object] = None,
 ) -> tuple:
     """Return a hashable cache key for reusing a loaded Boltz model across steps."""
     override_plain = (
@@ -72,6 +74,8 @@ def predict_model_cache_key(
         bool(checkpoint_diffusion_conditioning),
         bool(compile_pairformer),
         bool(compile_structure),
+        str(trainer_precision),
+        str(trainer_accelerator),
         json.dumps(override_plain, sort_keys=True, default=str),
     )
 
@@ -252,6 +256,8 @@ class Predict(Task):
                     self.compile_pairformer,
                     self.compile_structure,
                     self.override,
+                    trainer_precision=self.trainer.get("precision"),
+                    trainer_accelerator=self.trainer.get("accelerator"),
                 )
                 reused_model = _ACTIVE_MODEL_CACHE["models"].pop(cache_key, None)
 

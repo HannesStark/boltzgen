@@ -267,6 +267,37 @@ def gpu_profile_from_specs(
     )
 
 
+@lru_cache(maxsize=32)
+def _cached_cuda_profile(
+    idx: int,
+    fast_off: bool,
+    graphs_off: bool,
+    diffusion_prec_env: str,
+    pairformer_max_graphs_env: str,
+) -> GPUProfile:
+    name, cc, total_mem, smem, is_rocm = _device_hw_specs(idx)
+    triton_ok = triton_available()
+    bf16_ok = (
+        supports_bf16_mm_fp32_out(idx)
+        if (not is_rocm and cc[0] >= 8 and triton_ok and not fast_off)
+        else False
+    )
+    return gpu_profile_from_specs(
+        name=name,
+        cc=cc,
+        total_memory_bytes=total_mem,
+        smem_bytes=smem,
+        device_type="cuda",
+        is_rocm=is_rocm,
+        triton_ok=triton_ok,
+        bf16_mm_fp32=bf16_ok,
+        fast_kernels_off=fast_off,
+        cuda_graphs_off=graphs_off,
+        diffusion_prec_env=diffusion_prec_env,
+        pairformer_max_graphs_env=pairformer_max_graphs_env,
+    )
+
+
 def detect_gpu_profile(
     device: Optional[Union[torch.device, int, str]] = None,
 ) -> GPUProfile:
@@ -291,27 +322,12 @@ def detect_gpu_profile(
             )
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
 
-    name, cc, total_mem, smem, is_rocm = _device_hw_specs(idx)
-    fast_off = fast_kernels_disabled()
-    triton_ok = triton_available()
-    bf16_ok = (
-        supports_bf16_mm_fp32_out(idx)
-        if (not is_rocm and cc[0] >= 8 and triton_ok and not fast_off)
-        else False
-    )
-    return gpu_profile_from_specs(
-        name=name,
-        cc=cc,
-        total_memory_bytes=total_mem,
-        smem_bytes=smem,
-        device_type="cuda",
-        is_rocm=is_rocm,
-        triton_ok=triton_ok,
-        bf16_mm_fp32=bf16_ok,
-        fast_kernels_off=fast_off,
-        cuda_graphs_off=cuda_graphs_disabled(),
-        diffusion_prec_env=os.environ.get("BOLTZGEN_DIFFUSION_PREC", ""),
-        pairformer_max_graphs_env=os.environ.get("BOLTZGEN_PAIRFORMER_MAX_GRAPHS", ""),
+    return _cached_cuda_profile(
+        idx,
+        fast_kernels_disabled(),
+        cuda_graphs_disabled(),
+        os.environ.get("BOLTZGEN_DIFFUSION_PREC", ""),
+        os.environ.get("BOLTZGEN_PAIRFORMER_MAX_GRAPHS", ""),
     )
 
 
@@ -338,3 +354,4 @@ def clear_gpu_profile_cache() -> None:
     device_cc.cache_clear()
     _device_hw_specs.cache_clear()
     supports_bf16_mm_fp32_out.cache_clear()
+    _cached_cuda_profile.cache_clear()

@@ -170,7 +170,7 @@ class PairformerModule(nn.Module):
                 # Only pay graph capture overhead once a shape repeats across
                 # multiple designs (> 4 calls with default recycling_steps=3).
                 if hits < 5:
-                    return self._run_layers(
+                    return self._run_layers_oom_safe(
                         s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
                     )
                 # Evict oldest graphs according to detected GPU VRAM tier.
@@ -248,7 +248,31 @@ class PairformerModule(nn.Module):
             g.replay()
             return s_out.clone(), z_out.clone()
 
-        return self._run_layers(s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels)
+        return self._run_layers_oom_safe(
+            s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+        )
+
+    def _run_layers_oom_safe(
+        self,
+        s: Tensor,
+        z: Tensor,
+        mask: Tensor,
+        pair_mask: Tensor,
+        chunk_size_tri_attn: int,
+        use_kernels: bool,
+    ) -> Tuple[Tensor, Tensor]:
+        try:
+            return self._run_layers(
+                s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+            )
+        except torch.cuda.OutOfMemoryError:
+            if not self._graph_cache:
+                raise
+            self.invalidate_graph_cache()
+            torch.cuda.empty_cache()
+        return self._run_layers(
+            s, z, mask, pair_mask, chunk_size_tri_attn, use_kernels
+        )
 
 
 class PairformerLayer(nn.Module):
@@ -330,9 +354,10 @@ class PairformerLayer(nn.Module):
                 use_kernels=use_cuequiv_attn or use_kernels,
             )
         else:
+            # Preserve FP32 residual accumulation matching baseline's eval dropout mask promotion.
             z = z + self.tri_mul_out(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-            )
+            ).float()
             z = z + self.tri_mul_in(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
             )
@@ -499,9 +524,10 @@ class PairformerNoSeqLayer(nn.Module):
                 use_kernels=use_cuequiv_attn or use_kernels,
             )
         else:
+            # Preserve FP32 residual accumulation matching baseline's eval dropout mask promotion.
             z = z + self.tri_mul_out(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
-            )
+            ).float()
             z = z + self.tri_mul_in(
                 z, mask=pair_mask, use_kernels=use_cuequiv_mul or use_kernels
             )

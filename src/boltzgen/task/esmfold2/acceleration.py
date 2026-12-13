@@ -460,7 +460,7 @@ class AcceleratedInference:
                         self.model.structure_head, *args, **kwargs
                     )
                 except torch.cuda.OutOfMemoryError:
-                    if not can_retry:
+                    if not (can_retry and "trunk" in self.graphs):
                         raise
                     oom_retry = True
                 if oom_retry:
@@ -496,7 +496,7 @@ class AcceleratedInference:
                 try:
                     return conf_forward(*args, **kwargs)
                 except torch.cuda.OutOfMemoryError:
-                    if not can_retry:
+                    if not (can_retry and "trunk" in self.graphs):
                         raise
                     oom_retry = True
                 if oom_retry:
@@ -597,7 +597,15 @@ class AcceleratedInference:
                 ):
                     raise
                 capture_oom = is_oom
-                self.disabled.add(name)
+                if is_oom and tokens > 0:
+                    if name == "diffusion":
+                        self.diffusion_max_tokens = min(
+                            self.diffusion_max_tokens, tokens - 1
+                        )
+                    else:
+                        self.max_tokens = min(self.max_tokens, tokens - 1)
+                else:
+                    self.disabled.add(name)
                 self.stats[f"{name}_fallbacks"] += 1
                 logger.warning(
                     "ESMFold2 %s graph unavailable; using eager execution: %s",

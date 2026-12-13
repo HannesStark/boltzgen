@@ -462,13 +462,21 @@ def gather_keys(
         and supports_triton_cuda(x.device, min_cc=8)
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
-        out = torch.empty((B, K, 128, Dw), dtype=x.dtype, device=x.device)
-        total = B * K * 128
-        BD = 128 if Dw >= 128 else max(16, triton.next_power_of_2(Dw))
-        BR = 32 if Dw >= 64 else 128
-        grid = (triton.cdiv(total, BR), triton.cdiv(Dw, BD))
-        _k_gather_keys[grid](x, out, M, K, Dw, total, BR=BR, BD=BD, num_warps=4)
-        return out
+        try:
+            with torch.cuda.device(x.device):
+                out = torch.empty((B, K, 128, Dw), dtype=x.dtype, device=x.device)
+                total = B * K * 128
+                BD = 128 if Dw >= 128 else max(16, triton.next_power_of_2(Dw))
+                BR = 32 if Dw >= 64 else 128
+                grid = (triton.cdiv(total, BR), triton.cdiv(Dw, BD))
+                _k_gather_keys[grid](x, out, M, K, Dw, total, BR=BR, BD=BD, num_warps=4)
+                return out
+        except Exception as exc:  # noqa: BLE001
+            if (
+                isinstance(exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError))
+                or "out of memory" in str(exc).lower()
+            ):
+                raise
     return gather_keys_torch(x, K)
 
 
@@ -515,21 +523,23 @@ def _lw_for(lw: dict, hoist: dict, prec: str) -> dict:
 
 
 def _layer_hoists(layer: torch.nn.Module, c: torch.Tensor) -> dict[str, torch.Tensor]:
-    sn = layer.adaln.s_norm(c)
+    w_dtype = layer.adaln.s_norm.weight.dtype
+    c_in = c if c.dtype == w_dtype else c.to(w_dtype)
+    sn = layer.adaln.s_norm(c_in)
     S1 = torch.sigmoid(layer.adaln.s_scale(sn))
     B1 = layer.adaln.s_bias(sn)
-    G1 = layer.output_projection(c)
-    sn2 = layer.transition.adaln.s_norm(c)
+    G1 = layer.output_projection(c_in)
+    sn2 = layer.transition.adaln.s_norm(c_in)
     S2 = torch.sigmoid(layer.transition.adaln.s_scale(sn2))
     B2 = layer.transition.adaln.s_bias(sn2)
-    G2 = layer.transition.output_projection(c)
+    G2 = layer.transition.output_projection(c_in)
     return {
-        "S1": S1.contiguous(),
-        "B1": B1.contiguous(),
-        "G1": G1.contiguous(),
-        "S2": S2.contiguous(),
-        "B2": B2.contiguous(),
-        "G2": G2.contiguous(),
+        "S1": S1.float().contiguous(),
+        "B1": B1.float().contiguous(),
+        "G1": G1.float().contiguous(),
+        "S2": S2.float().contiguous(),
+        "B2": B2.float().contiguous(),
+        "G2": G2.float().contiguous(),
     }
 
 
@@ -579,26 +589,28 @@ def atom_fused_supported(score_model: torch.nn.Module, device: torch.device) -> 
     return True
 
 
-def _atom_weight_version(score_model: torch.nn.Module) -> tuple:
+def _atom_weight_version(score_model: torch.nn.Module) -> Optional[tuple]:
     enc = score_model.atom_attention_encoder
     dec = score_model.atom_attention_decoder
-    return tuple(
-        (
-            p.data_ptr(),
-            -1 if p.is_inference() else p._version,
-            p.dtype,
-            p.device,
-        )
-        for mod in (enc, dec)
-        for p in mod.parameters()
-    )
+    entries = []
+    for mod in (enc, dec):
+        for p in mod.parameters():
+            if p.is_inference():
+                return None
+            entries.append((p.data_ptr(), p._version, p.dtype, p.device))
+    return tuple(entries)
 
 
 def get_packed_atom_weights(score_model: torch.nn.Module, device: torch.device) -> dict:
     """Return cached packed weights on ``score_model`` for fused atom encoder/decoder."""
     ver = _atom_weight_version(score_model)
     cached = getattr(score_model, "_fast_atom_weights", None)
-    if cached is not None and cached["device"] == device and cached.get("ver") == ver:
+    if (
+        ver is not None
+        and cached is not None
+        and cached["device"] == device
+        and cached.get("ver") == ver
+    ):
         return cached
     enc = score_model.atom_attention_encoder
     dec = score_model.atom_attention_decoder
@@ -623,7 +635,8 @@ def get_packed_atom_weights(score_model: torch.nn.Module, device: torch.device) 
             "WPOS": f(dec.atom_feat_to_atom_pos_update[1].weight),
         }
         w["WATT_bf16"] = w["WATT"].to(torch.bfloat16)
-    score_model._fast_atom_weights = w
+    if ver is not None:
+        score_model._fast_atom_weights = w
     return w
 
 
@@ -673,9 +686,10 @@ def prepare_atom_sample_pack(
     if (
         enc_bias.dim() != 5
         or dec_bias.dim() != 5
-        or enc_bias.shape[1] != Kw
-        or enc_bias.shape[2] != WQ
-        or enc_bias.shape[3] != WK
+        or enc_bias.shape[:4] != (B, Kw, WQ, WK)
+        or dec_bias.shape[:4] != (B, Kw, WQ, WK)
+        or enc_bias.shape[4] < 12
+        or dec_bias.shape[4] < 12
     ):
         return None
     dev = pad.device
@@ -829,6 +843,16 @@ def fused_atom_encoder(
 
     Returns ``(a [B*m, NT, 768], q_skip [B*m, M, 128])``.
     """
+    with torch.cuda.device(r_noisy.device):
+        return _fused_atom_encoder_impl(weights, pack, r_noisy, multiplicity)
+
+
+def _fused_atom_encoder_impl(
+    weights: dict,
+    pack: AtomSamplePack,
+    r_noisy: torch.Tensor,
+    multiplicity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     B, M, NT = pack.B, pack.M, pack.NT
     m = int(multiplicity)
     R = B * m * M
@@ -964,6 +988,20 @@ def fused_atom_decoder(
     multiplicity: int,
 ) -> torch.Tensor:
     """Run fused 3-layer AtomAttentionDecoder + final coordinate update projection."""
+    with torch.cuda.device(a.device):
+        return _fused_atom_decoder_impl(
+            decoder_module, weights, pack, a, q_skip, multiplicity
+        )
+
+
+def _fused_atom_decoder_impl(
+    decoder_module: torch.nn.Module,
+    weights: dict,
+    pack: AtomSamplePack,
+    a: torch.Tensor,
+    q_skip: torch.Tensor,
+    multiplicity: int,
+) -> torch.Tensor:
     B, M, NT = pack.B, pack.M, pack.NT
     m = int(multiplicity)
     R = B * m * M
@@ -976,7 +1014,9 @@ def fused_atom_decoder(
     act = torch.bfloat16 if prec == "bf16" else torch.float32
 
     with torch.autocast("cuda", enabled=False):
-        a_to_q = decoder_module.a_to_q_trans(a.float()).contiguous()
+        w_dtype = decoder_module.a_to_q_trans.weight.dtype
+        a_in = a if a.dtype == w_dtype else a.to(w_dtype)
+        a_to_q = decoder_module.a_to_q_trans(a_in).float().contiguous()
 
     x = torch.empty((R, D), dtype=torch.float32, device=dev)
     qkv = torch.empty((R, 3 * D), dtype=act, device=dev)

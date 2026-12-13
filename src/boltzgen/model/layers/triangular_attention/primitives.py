@@ -273,20 +273,42 @@ logger = logging.getLogger(__name__)
 _FLASH_TRIATTN_DISABLED = False
 _CUEQ_SM120_TRIATTN_DISABLED = False
 _CUEQ_SM120_MIN_SEQ_K = 200
+_CUEQ_SM120_MIN_SEQ_Q = 101
+_CUEQ_SM120F_SUPPORT: Optional[bool] = None
+
+
+def _cueq_has_sm120f_support() -> bool:
+    """Return True if installed cuequivariance_ops_torch supports SM120f."""
+    global _CUEQ_SM120F_SUPPORT
+    if _CUEQ_SM120F_SUPPORT is None:
+        try:
+            from cuequivariance_ops_torch import triangle_attention as _cueq_ops
+
+            _CUEQ_SM120F_SUPPORT = bool(
+                getattr(_cueq_ops, "_HAS_SM120F_SUPPORT", False)
+            )
+        except Exception:  # noqa: BLE001
+            _CUEQ_SM120F_SUPPORT = False
+    return _CUEQ_SM120F_SUPPORT
 
 
 def _prefer_cueq_sm120_triattn(
-    q: torch.Tensor, k: torch.Tensor
+    q: torch.Tensor, k: torch.Tensor, *, is_training: bool = False
 ) -> Optional[torch.dtype]:
-    """Return target 16-bit dtype when cuEq SM120f beats Triton on Blackwell sm_120+."""
-    if _CUEQ_SM120_TRIATTN_DISABLED or torch.is_grad_enabled() or not q.is_cuda:
+    """Return target 16-bit dtype when cuEq SM120f beats Triton on Blackwell sm_120."""
+    if (
+        is_training
+        or _CUEQ_SM120_TRIATTN_DISABLED
+        or torch.is_grad_enabled()
+        or not q.is_cuda
+    ):
         return None
     from boltzgen.model.kernels import detect_gpu_profile, fast_kernels_disabled
 
     if fast_kernels_disabled():
         return None
     profile = detect_gpu_profile(q.device)
-    if profile.is_rocm or profile.cc[0] < 12:
+    if profile.is_rocm or profile.cc != (12, 0):
         return None
     eff_dt = (
         torch.get_autocast_dtype("cuda")
@@ -299,16 +321,30 @@ def _prefer_cueq_sm120_triattn(
         q.dim() < 4
         or k.dim() != q.dim()
         or q.shape[-1] not in (32, 64, 128)
+        or q.shape[-2] < _CUEQ_SM120_MIN_SEQ_Q
         or k.shape[-2] < _CUEQ_SM120_MIN_SEQ_K
+        or (k.shape[-2] % 8) != 0
     ):
+        return None
+    if not _cueq_has_sm120f_support():
         return None
     return eff_dt
 
 
+def _fallback_pytorch_triattn(q, k, v, tri_bias, mask, scale):
+    biases = [tri_bias]
+    if mask is not None:
+        zero = torch.zeros((), dtype=tri_bias.dtype, device=q.device)
+        neg_val = -6e4 if tri_bias.dtype == torch.float16 else -1e9
+        neg_inf = torch.full((), neg_val, dtype=tri_bias.dtype, device=q.device)
+        biases = [torch.where(mask, zero, neg_inf), tri_bias]
+    return _attention(q * scale, k, v, biases)
+
+
 @torch.compiler.disable
-def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
+def kernel_triangular_attn(q, k, v, tri_bias, mask, scale, *, is_training: bool = False):
     global _FLASH_TRIATTN_DISABLED, _CUEQ_SM120_TRIATTN_DISABLED
-    sm120_dt = _prefer_cueq_sm120_triattn(q, k)
+    sm120_dt = _prefer_cueq_sm120_triattn(q, k, is_training=is_training)
     if sm120_dt is not None:
         try:
             from cuequivariance_torch.primitives.triangle import triangle_attention
@@ -330,13 +366,13 @@ def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
                     "cuEquivariance SM120f triangle attention unavailable; falling back to Triton: %s",
                     exc,
                 )
-    if not _FLASH_TRIATTN_DISABLED:
+    if not is_training and not _FLASH_TRIATTN_DISABLED:
         from boltzgen.model.kernels.triattn import (
             flash_triangle_attention,
             flash_triattn_supported,
         )
 
-        if flash_triattn_supported(q, k, v, tri_bias):
+        if flash_triattn_supported(q, k, v, tri_bias, mask=mask):
             try:
                 return flash_triangle_attention(
                     q, k, v, tri_bias, mask=mask, scale=scale
@@ -356,15 +392,10 @@ def kernel_triangular_attn(q, k, v, tri_bias, mask, scale):
                 )
     try:
         from cuequivariance_torch.primitives.triangle import triangle_attention
-    except ImportError:
-        biases = [tri_bias]
-        if mask is not None:
-            zero = torch.zeros((), dtype=tri_bias.dtype, device=q.device)
-            neg_inf = torch.full((), -1e9, dtype=tri_bias.dtype, device=q.device)
-            biases = [torch.where(mask, zero, neg_inf), tri_bias]
-        return _attention(q * scale, k, v, biases)
 
-    return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
+        return triangle_attention(q, k, v, tri_bias, mask=mask, scale=scale)
+    except (ImportError, NotImplementedError):
+        return _fallback_pytorch_triattn(q, k, v, tri_bias, mask, scale)
 
 
 class Attention(nn.Module):
@@ -503,6 +534,7 @@ class Attention(nn.Module):
                 tri_bias=tri_bias,
                 mask=mask.bool(),
                 scale=scale,
+                is_training=self.training,
             )
             o = o.transpose(-2, -3)
 

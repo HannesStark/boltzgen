@@ -122,6 +122,7 @@ _CONFIG_BY_CC: Dict[Tuple[int, int], Dict[str, Dict[int, Dict[str, int]]]] = {
 }
 
 _USE_SAFE_SETTINGS = False
+_SAFE_KEYS: set[tuple[int, str, int]] = set()
 _ONES: Dict[torch.device, torch.Tensor] = {}
 
 if triton_available():
@@ -818,7 +819,8 @@ def _pick_config(
     seq_k: Optional[int] = None,
 ) -> Dict[str, int]:
     dclass = "fp32" if dtype == torch.float32 else "16bit"
-    if _USE_SAFE_SETTINGS:
+    dev_idx = device.index if device.index is not None else -1
+    if _USE_SAFE_SETTINGS or (dev_idx, dclass, D) in _SAFE_KEYS:
         return dict(_SAFE_SINGLE_STAGE[dclass][D])
     profile = detect_gpu_profile(device)
     by_cc = _CONFIG_BY_CC.get(profile.cc, {}).get(dclass, {})
@@ -853,6 +855,7 @@ def flash_triattn_supported(
     k: torch.Tensor,
     v: torch.Tensor,
     bias: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
 ) -> bool:
     if torch.is_grad_enabled():
         return False
@@ -874,6 +877,10 @@ def flash_triattn_supported(
     b5 = _ensure_dims(bias, 5)
     if b5.shape[1] != 1:
         return False
+    if mask is not None:
+        m5 = _ensure_dims(mask, 5)
+        if m5.shape[2] != 1 or m5.shape[3] != 1:
+            return False
     q5, k5, v5 = _ensure_dims(q, 5), _ensure_dims(k, 5), _ensure_dims(v, 5)
     SQ, SK, D = int(q5.shape[3]), int(k5.shape[3]), int(q5.shape[4])
     SKp = -(-SK // 16) * 16
@@ -896,7 +903,7 @@ def flash_triangle_attention(
     scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Drop-in Triton flash triangle attention matching ``cuequivariance`` semantics."""
-    global _USE_SAFE_SETTINGS
+    orig_ndim = q.dim()
     q = _ensure_dims(q, 5)
     k = _ensure_dims(k, 5)
     v = _ensure_dims(v, 5)
@@ -907,6 +914,10 @@ def flash_triangle_attention(
         )
     if mask is not None:
         mask = _ensure_dims(mask, 5)
+        if mask.shape[2] != 1 or mask.shape[3] != 1:
+            raise ValueError(
+                f"flash_triangle_attention requires mask.shape[2:4] == (1, 1), got {tuple(mask.shape)}"
+            )
         if mask.dtype != torch.bool:
             mask = mask.to(torch.bool)
 
@@ -929,9 +940,14 @@ def flash_triangle_attention(
 
     out = torch.empty((B, N, H, SQ, D), dtype=q.dtype, device=q.device)
     if out.numel() == 0:
+        while out.dim() > orig_ndim:
+            out = out.squeeze(0)
         return out
     if SK == 0:
-        return out.fill_(float("nan"))
+        out.fill_(float("nan"))
+        while out.dim() > orig_ndim:
+            out = out.squeeze(0)
+        return out
 
     if q.stride(-1) != 1:
         q = q.contiguous()
@@ -944,12 +960,19 @@ def flash_triangle_attention(
 
     if mask is not None:
         mask_u8 = mask.view(torch.uint8)
-        smb, smi, smk = mask_u8.stride(0), mask_u8.stride(1), mask_u8.stride(4)
+        smb = 0 if mask_u8.shape[0] == 1 else mask_u8.stride(0)
+        smi = 0 if mask_u8.shape[1] == 1 else mask_u8.stride(1)
+        smk = 0 if mask_u8.shape[4] == 1 else mask_u8.stride(4)
         has_mask = True
     else:
         mask_u8 = out
         smb = smi = smk = 0
         has_mask = False
+
+    sbb = 0 if bias.shape[0] == 1 else bias.stride(0)
+    sbh = 0 if bias.shape[2] == 1 else bias.stride(2)
+    sbq = 0 if bias.shape[3] == 1 else bias.stride(3)
+    sbk = 0 if bias.shape[4] == 1 else bias.stride(4)
 
     cfg = _pick_config(D, q.dtype, q.device, seq_k=SK)
     want16 = q.dtype != torch.float32 and SK >= 256
@@ -958,113 +981,119 @@ def flash_triangle_attention(
     if (
         int(SK) * max(int(k.stride(3)), int(v.stride(3))) + D >= 2**31
         or int(SQ) * max(int(q.stride(3)), int(out.stride(3))) + D >= 2**31
-        or int(SQ) * abs(int(bias.stride(3))) + int(SK) * abs(int(bias.stride(4))) >= 2**31
+        or int(SQ) * abs(int(sbq)) + int(SK) * abs(int(sbk)) >= 2**31
         or SQ * SKp >= 2**31
     ):
         raise ValueError("flash_triangle_attention: tensor too large for int32 tile offsets")
     PB, PK = 32, 128
     nqb = triton.cdiv(SQ, PB)
     n_flags = B * H * nqb
-    bias32 = torch.empty((B, 1, H, SQ, SKp), dtype=torch.float32, device=q.device)
-    if want16:
-        bias16_t = torch.empty((B, 1, H, SQ, SKp), dtype=q.dtype, device=q.device)
-        flags = torch.empty((max(n_flags, 1),), dtype=torch.int32, device=q.device)
-    else:
-        bias16_t = bias32
-        flags = _ONES.get(q.device)
-        if flags is None:
-            flags = torch.ones((1,), dtype=torch.int32, device=q.device)
-            _ONES[q.device] = flags
-        n_flags = 1
+    with torch.cuda.device(q.device):
+        bias32 = torch.empty((B, 1, H, SQ, SKp), dtype=torch.float32, device=q.device)
+        if want16:
+            bias16_t = torch.empty((B, 1, H, SQ, SKp), dtype=q.dtype, device=q.device)
+            flags = torch.empty((max(n_flags, 1),), dtype=torch.int32, device=q.device)
+        else:
+            bias16_t = bias32
+            flags = _ONES.get(q.device)
+            if flags is None:
+                flags = torch.ones((1,), dtype=torch.int32, device=q.device)
+                _ONES[q.device] = flags
+            n_flags = 1
 
-    _bias_prep[(nqb, B * H)](
-        bias,
-        bias32,
-        bias16_t,
-        flags,
-        bias.stride(0),
-        bias.stride(2),
-        bias.stride(3),
-        bias.stride(4),
-        H,
-        SQ,
-        SK,
-        SKp,
-        nqb,
-        PB=PB,
-        PK=PK,
-        MAKE16=want16,
-        num_warps=4,
-        num_stages=2,
-    )
-
-    ip = "tf32" if torch.backends.cuda.matmul.allow_tf32 else "ieee"
-
-    def _run_attn(c: Dict[str, int]) -> None:
-        bm, bn, rows, order = c["BLOCK_M"], c["BLOCK_N"], c["ROWS"], int(c.get("ORDER", 0))
-        n_q, n_r = triton.cdiv(SQ, bm), triton.cdiv(N, rows)
-        grid = (n_q, n_r, B * H) if order == 0 else (n_r, n_q, B * H)
-        _flash_triattn_fwd[grid](
-            q,
-            k,
-            v,
+        _bias_prep[(nqb, B * H)](
+            bias,
             bias32,
             bias16_t,
             flags,
-            mask_u8,
-            out,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            q.stride(3),
-            k.stride(0),
-            k.stride(1),
-            k.stride(2),
-            k.stride(3),
-            v.stride(0),
-            v.stride(1),
-            v.stride(2),
-            v.stride(3),
-            bias32.stride(0),
-            bias32.stride(2),
-            bias32.stride(3),
-            smb,
-            smi,
-            smk,
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            out.stride(3),
-            N,
+            sbb,
+            sbh,
+            sbq,
+            sbk,
+            H,
             SQ,
             SK,
-            H,
-            n_flags,
-            float(scale),
-            HEAD_DIM=D,
-            BLOCK_M=bm,
-            BLOCK_N=bn,
-            ROWS=rows,
-            HAS_MASK=has_mask,
-            BIAS16=1 if want16 else 0,
-            ORDER=order,
-            MSCAN=1024,
-            NFLAG=max(1024, triton.next_power_of_2(n_flags)),
-            IP=ip,
-            num_warps=c["num_warps"],
-            num_stages=c["num_stages"],
+            SKp,
+            nqb,
+            PB=PB,
+            PK=PK,
+            MAKE16=want16,
+            num_warps=4,
+            num_stages=2,
         )
 
-    try:
-        _run_attn(cfg)
-    except Exception as exc:
-        if (
-            isinstance(exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError))
-            or "out of memory" in str(exc).lower()
-            or _USE_SAFE_SETTINGS
-        ):
-            raise
-        _USE_SAFE_SETTINGS = True
+        ip = "tf32" if torch.backends.cuda.matmul.allow_tf32 else "ieee"
+
+        def _run_attn(c: Dict[str, int]) -> None:
+            bm, bn, rows, order = c["BLOCK_M"], c["BLOCK_N"], c["ROWS"], int(c.get("ORDER", 0))
+            n_q, n_r = triton.cdiv(SQ, bm), triton.cdiv(N, rows)
+            grid = (n_q, n_r, B * H) if order == 0 else (n_r, n_q, B * H)
+            _flash_triattn_fwd[grid](
+                q,
+                k,
+                v,
+                bias32,
+                bias16_t,
+                flags,
+                mask_u8,
+                out,
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                q.stride(3),
+                k.stride(0),
+                k.stride(1),
+                k.stride(2),
+                k.stride(3),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                v.stride(3),
+                bias32.stride(0),
+                bias32.stride(2),
+                bias32.stride(3),
+                smb,
+                smi,
+                smk,
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                N,
+                SQ,
+                SK,
+                H,
+                n_flags,
+                float(scale),
+                HEAD_DIM=D,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                ROWS=rows,
+                HAS_MASK=has_mask,
+                BIAS16=1 if want16 else 0,
+                ORDER=order,
+                MSCAN=1024,
+                NFLAG=max(1024, triton.next_power_of_2(n_flags)),
+                IP=ip,
+                num_warps=c["num_warps"],
+                num_stages=c["num_stages"],
+            )
+
         dclass = "fp32" if q.dtype == torch.float32 else "16bit"
-        _run_attn(_SAFE_SINGLE_STAGE[dclass][D])
+        dev_idx = q.device.index if q.device.index is not None else -1
+        safe_key = (dev_idx, dclass, D)
+        try:
+            _run_attn(cfg)
+        except Exception as exc:
+            if (
+                isinstance(exc, (ValueError, TypeError, torch.cuda.OutOfMemoryError))
+                or "out of memory" in str(exc).lower()
+                or _USE_SAFE_SETTINGS
+                or safe_key in _SAFE_KEYS
+            ):
+                raise
+            _SAFE_KEYS.add(safe_key)
+            _run_attn(_SAFE_SINGLE_STAGE[dclass][D])
+    while out.dim() > orig_ndim:
+        out = out.squeeze(0)
     return out
