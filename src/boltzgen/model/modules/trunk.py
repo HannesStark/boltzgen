@@ -366,8 +366,10 @@ class TemplateModule(nn.Module):
             frame_t = frame_t.unsqueeze(2).unsqueeze(-1)
             ca_coords = ca_coords.unsqueeze(3).unsqueeze(-1)
             vector = torch.matmul(frame_rot, (ca_coords - frame_t))
-            norm = torch.norm(vector, dim=-1, keepdim=True)
-            unit_vector = torch.where(norm > 0, vector / norm, torch.zeros_like(vector))
+            norm = torch.norm(vector, dim=-2, keepdim=True)
+            nonzero = norm > 0
+            safe_norm = torch.where(nonzero, norm, torch.ones_like(norm))
+            unit_vector = torch.where(nonzero, vector / safe_norm, torch.zeros_like(vector))
             unit_vector = unit_vector.squeeze(-1)
 
             a_tij = torch.cat([distogram, b_cb_mask, unit_vector, b_frame_mask], dim=-1)
