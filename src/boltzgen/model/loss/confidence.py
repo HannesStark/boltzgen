@@ -341,7 +341,6 @@ def get_target_pae(
     with torch.autocast("cuda", enabled=False):
         # Retrieve frames and resolved masks
         frames_idx_original = feats["frames_idx"]
-        mask_frame_true = feats["frame_resolved_mask"]
 
         # Adjust the frames for nonpolymers after symmetry correction!
         # NOTE: frames of polymers do not change under symmetry!
@@ -369,7 +368,7 @@ def get_target_pae(
 
         # Compute pred frames and mask
         frames_idx_pred, mask_collinear_pred = compute_frame_pred(
-            pred_atom_coords, frames_idx_original, feats, multiplicity
+            pred_atom_coords, frames_idx_original, feats, multiplicity, resolved_mask=true_coords_resolved_mask
         )
         frame_pred_atom_a, frame_pred_atom_b, frame_pred_atom_c = (
             frames_idx_pred[:, :, :, 0],
@@ -389,23 +388,22 @@ def get_target_pae(
             ((true_coords_transformed - pred_coords_transformed) ** 2).sum(-1) + 1e-8
         )
 
-        # Compute mask for the pae loss, preserving both batch and multiplicity dimensions.
-        b_orig = B // multiplicity
-        if true_coords_resolved_mask.shape[0] == B:
-            resolved_bm = true_coords_resolved_mask.reshape(b_orig, multiplicity, -1)
-            b_true_resolved_mask = resolved_bm[
-                torch.arange(b_orig, device=pred_coords_transformed.device)[:, None, None],
-                torch.arange(multiplicity, device=pred_coords_transformed.device)[None, :, None],
-                frame_true_atom_b,
-            ]
-        else:
-            b_true_resolved_mask = true_coords_resolved_mask[
-                torch.arange(b_orig, device=pred_coords_transformed.device)[:, None, None],
-                frame_true_atom_b,
-            ]
+        # Compute mask for the pae loss
+        matched_mask = true_coords_resolved_mask.reshape(B // multiplicity, multiplicity, -1)
+        frame_atoms_resolved = torch.gather(
+            matched_mask, 2, frames_idx_true.reshape(B // multiplicity, multiplicity, -1)
+        ).reshape(*frames_idx_true.shape)
+        center_token = torch.gather(
+            feats["atom_to_token"].int().argmax(dim=-1)[:, None, :].expand(-1, multiplicity, -1),
+            2,
+            frame_true_atom_b,
+        )
+        owns_center = center_token == torch.arange(frame_true_atom_b.shape[-1], device=center_token.device)
+        mask_frame_true = frame_atoms_resolved.bool().all(dim=-1) & owns_center
+        b_true_resolved_mask = torch.gather(matched_mask, 2, frame_true_atom_b) * owns_center
 
         pair_mask = (
-            mask_frame_true[:, None, :, None]  # if true frame is invalid
+            mask_frame_true[:, :, :, None]  # if true frame is invalid
             * mask_collinear_true[:, :, :, None]  # if true frame is invalid
             * mask_collinear_pred[:, :, :, None]  # if pred frame is invalid
             * b_true_resolved_mask[:, :, None, :]  # If atom j is not resolved
