@@ -1147,8 +1147,6 @@ class AtomDiffusion(Module):
                 coords_traj.append(atom_coords_next)
                 x0_coords_traj.append(atom_coords_denoised)
             atom_coords = atom_coords_next
-        if save_traj:
-            coords_traj.append(atom_coords)
 
         result = dict(
             sample_atom_coords=atom_coords,
