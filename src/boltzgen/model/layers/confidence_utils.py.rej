@@ -1,0 +1,16 @@
+diff a/src/boltzgen/model/layers/confidence_utils.py b/src/boltzgen/model/layers/confidence_utils.py	(rejected hunks)
+@@ -67,11 +74,10 @@
+                 resolved_pair[resolved_pair == 1] = torch.inf
+                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
+             else:
+-                if resolved_mask is None:
+-                    resolved_mask = feats["atom_resolved_mask"]
++                chain_resolved = resolved_mask[i, :, mask_chain_atom.bool()]
+                 resolved_pair = 1 - (
+-                    resolved_mask[i][mask_chain_atom.bool()][None, :]
+-                    * resolved_mask[i][mask_chain_atom.bool()][:, None]
++                    chain_resolved[:, None, :]
++                    * chain_resolved[:, :, None]
+                 ).to(torch.float32)
+                 resolved_pair[resolved_pair == 1] = torch.inf
+                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
