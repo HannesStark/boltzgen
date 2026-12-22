@@ -110,9 +110,16 @@ class BoltzMasker(Module):
             new["feature_asym_id"] = clone["feature_asym_id"]
             new["symmetric_group"] = clone["symmetric_group"]
             new["token_to_res"] = clone["token_to_res"]
-            new["token_bonds"] = torch.zeros_like(
-                clone["token_bonds"]
-            )  # TODO: This is a mistake and needs to be fixed for the next training run. These should be copied not overridden (if we are not doing small molecule design)
+            # Keep known fixed-context bonds; do not expose edges incident to
+            # design tokens. Existing checkpoints were trained with zero bonds,
+            # so training/inference must use a consistent conditioning policy.
+            fixed = token_pad_mask & ~design_mask
+            fixed_pairs = fixed[:, :, None] & fixed[:, None, :]
+            new["token_bonds"] = torch.where(
+                fixed_pairs[..., None],
+                clone["token_bonds"],
+                torch.zeros_like(clone["token_bonds"]),
+            )
             new["type_bonds"] = clone["type_bonds"]
 
             template_keys = [
