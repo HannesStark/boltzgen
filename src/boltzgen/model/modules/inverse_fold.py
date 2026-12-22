@@ -58,8 +58,6 @@ def build_constraint_logit_mask(
     0.0 = allowed, -inf = disallowed.
     """
     num_aa = len(canonical_tokens)
-    has_per_residue_constraints = False
-
     if aa_constraint_mask is None:
         per_residue_blocked = torch.zeros(
             num_nodes, num_aa, dtype=torch.bool, device=device
@@ -67,19 +65,11 @@ def build_constraint_logit_mask(
     else:
         expected_shape = (num_nodes, num_aa)
         if aa_constraint_mask.shape != expected_shape:
-            warnings.warn(
+            raise ValueError(
                 f"aa_constraint_mask shape mismatch: "
-                f"got {aa_constraint_mask.shape}, expected {expected_shape}. "
-                f"Ignoring per-residue constraints.",
-                RuntimeWarning,
-                stacklevel=2,
+                f"got {aa_constraint_mask.shape}, expected {expected_shape}."
             )
-            per_residue_blocked = torch.zeros(
-                num_nodes, num_aa, dtype=torch.bool, device=device
-            )
-        else:
-            has_per_residue_constraints = True
-            per_residue_blocked = aa_constraint_mask.to(device=device) > 0
+        per_residue_blocked = aa_constraint_mask.to(device=device) > 0
 
     global_blocked = torch.zeros(num_aa, dtype=torch.bool, device=device)
     for res_type in inverse_fold_restriction:
@@ -87,27 +77,12 @@ def build_constraint_logit_mask(
 
     combined_blocked = per_residue_blocked | global_blocked.unsqueeze(0)
     all_blocked = combined_blocked.all(dim=1)
-
-    if all_blocked.any() and has_per_residue_constraints:
+    if all_blocked.any():
         blocked_positions = torch.where(all_blocked)[0].tolist()
-        warnings.warn(
-            f"Positions {blocked_positions} have all amino acids blocked by the "
-            f"combination of per-residue constraints and '--inverse_fold_avoid'. "
-            f"Relaxing per-residue constraints for these positions.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        per_residue_blocked = per_residue_blocked.clone()
-        per_residue_blocked[all_blocked] = False
-        combined_blocked = per_residue_blocked | global_blocked.unsqueeze(0)
-
-    still_all_blocked = combined_blocked.all(dim=1)
-    if still_all_blocked.any():
-        blocked_positions = torch.where(still_all_blocked)[0].tolist()
         raise ValueError(
             f"Inverse folding has no valid amino acids at token positions "
-            f"{blocked_positions} after applying '--inverse_fold_avoid'. "
-            f"Reduce global restrictions to keep at least one amino acid."
+            f"{blocked_positions} after applying per-residue constraints and "
+            f"'--inverse_fold_avoid'."
         )
 
     return combined_blocked.to(dtype=torch.float32) * (-inf)
