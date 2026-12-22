@@ -1,0 +1,29 @@
+diff a/src/boltzgen/model/loss/confidence.py b/src/boltzgen/model/loss/confidence.py	(rejected hunks)
+@@ -390,15 +389,21 @@
+         )
+ 
+         # Compute mask for the pae loss
+-        b_true_resolved_mask = true_coords_resolved_mask[
+-            torch.arange(B // multiplicity)[:, None, None].to(
+-                pred_coords_transformed.device
+-            ),
++        matched_mask = true_coords_resolved_mask.reshape(B // multiplicity, multiplicity, -1)
++        frame_atoms_resolved = torch.gather(
++            matched_mask, 2, frames_idx_true.reshape(B // multiplicity, multiplicity, -1)
++        ).reshape(*frames_idx_true.shape)
++        center_token = torch.gather(
++            feats["atom_to_token"].int().argmax(dim=-1)[:, None, :].expand(-1, multiplicity, -1),
++            2,
+             frame_true_atom_b,
+-        ]
++        )
++        owns_center = center_token == torch.arange(frame_true_atom_b.shape[-1], device=center_token.device)
++        mask_frame_true = frame_atoms_resolved.bool().all(dim=-1) & owns_center
++        b_true_resolved_mask = torch.gather(matched_mask, 2, frame_true_atom_b) * owns_center
+ 
+         pair_mask = (
+-            mask_frame_true[:, None, :, None]  # if true frame is invalid
++            mask_frame_true[:, :, :, None]  # if true frame is invalid
+             * mask_collinear_true[:, :, :, None]  # if true frame is invalid
+             * mask_collinear_pred[:, :, :, None]  # if pred frame is invalid
+             * b_true_resolved_mask[:, :, None, :]  # If atom j is not resolved

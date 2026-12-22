@@ -250,7 +250,7 @@ def plddt_reg_loss(
         multiplicity=multiplicity,
     )
 
-    loss_fn = nn.HuberLoss(delta=0.03)
+    loss_fn = nn.HuberLoss(delta=0.03, reduction="none")
     errors = loss_fn(pred_lddt, target_lddt)
 
     atom_mask = atom_mask.squeeze(-1)
@@ -485,7 +485,7 @@ def pae_reg_loss(
     pred_ptm = tm_function(pred_pae, N_res)
     target_ptm = tm_function(target_pae, N_res)
 
-    loss_fn = nn.HuberLoss(delta=0.03)
+    loss_fn = nn.HuberLoss(delta=0.03, reduction="none")
     errors = loss_fn(pred_ptm, target_ptm)
 
     loss = torch.sum(errors * pair_mask, dim=(-2, -1)) / (
@@ -594,7 +594,7 @@ def pde_reg_loss(
 
     target_pde = torch.clamp(target_pde, max=max_dist)
 
-    loss_fn = nn.HuberLoss(delta=0.03)
+    loss_fn = nn.HuberLoss(delta=0.03, reduction="none")
     errors = loss_fn(pred_pde / max_dist, target_pde / max_dist)
 
     loss = torch.sum(errors * mask, dim=(-2, -1)) / (
