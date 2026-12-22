@@ -1523,7 +1523,7 @@ def process_atom_features(
     coords = coords - center[:, None]
 
     # Apply random roto-translation to the input conformers
-    for i in range(torch.max(ref_space_uid)):
+    for i in range(int(torch.max(ref_space_uid)) + 1):
         included = ref_space_uid == i
         # TODO: replace this code with the commented out code below when training a new model
         if torch.sum(included) > 0 and torch.any(resolved_mask[included]):
