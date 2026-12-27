@@ -1824,15 +1824,16 @@ def res_from_atom14(
     distances = torch.cdist(design_coords[:, :4], design_coords[:, 4:])
     value, argmin = torch.min(distances, dim=1)
     argmin[value > threshold] = -1
-    arange = torch.arange(len(const.ref_atoms["GLY"]), device=argmin.device)
+    backbone_size = len(const.ref_atoms["GLY"])
+    arange = torch.arange(backbone_size, device=argmin.device)
     counts = (argmin[:, :, None] == arange[None, None, :]).sum(1).long()
 
     # update res_type and name
     # counts has shape N x 4, now we extract which combination of counts corresponds to which restype
     # Invalid counts will be turned into UNK. Note that there also exists a valid count that encodes UNK.
+    decoded = [const.placement_count_to_token.get(tuple(row)) for row in counts.tolist()]
     res_type_letters = [
-        const.placement_count_to_token.get(tuple(count.tolist()), invalid_token)
-        for count in counts
+        token if token is not None else invalid_token for token in decoded
     ]
     res_type = [const.token_ids[ttype] for ttype in res_type_letters]
     res_type = torch.tensor(res_type).to(feat["res_type"])
@@ -1844,9 +1845,20 @@ def res_from_atom14(
     # update ref_element, and ref_atom_name_chars, ref_charge,
     design_names = feat["ref_atom_name_chars"][atom_design_mask]
     design_elements = feat["ref_element"][atom_design_mask]
+    markers = (argmin >= 0).tolist()
     for design_token_index, res_type_letter in enumerate(res_type_letters):
-        for atom14_idx, atom_name in enumerate(const.ref_atoms[res_type_letter]):
+        for atom14_idx, ref_name in enumerate(const.ref_atoms[res_type_letter]):
             design_atom_idx = design_token_index * 14 + atom14_idx
+
+            # A fallback name such as UNK's CB must not turn a marker into an
+            # occupied atom. Keep its coordinates for explicit fake-atom export.
+            atom_name = ref_name
+            if (
+                decoded[design_token_index] is None
+                and atom14_idx >= backbone_size
+                and markers[design_token_index][atom14_idx - backbone_size]
+            ):
+                atom_name = f"{const.fake_element}{atom14_idx}"
 
             name = convert_atom_name(atom_name)
             name = torch.tensor(name).to(feat["ref_element"])
