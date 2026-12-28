@@ -1268,6 +1268,7 @@ def test_exact_integer_ceiling_at_point_estimate_and_capped_summary_wording(
     )
     plan = ab.AdaptiveBudgetPlan(
         config_fingerprint="abc",
+        config_fingerprint_inputs={},
         settings=capped_settings,
         pilot_actual_designs=10,
         pilot_batches=1,
@@ -1908,7 +1909,7 @@ def test_filter_outdir_interpolation_orphan_metrics_and_mixed_if_layout(
         ),
         if_yaml,
     )
-    with pytest.raises(ValueError, match="Incompatible existing inverse-folded outputs"):
+    with pytest.raises(ValueError, match="Incompatible or orphan inverse-folded outputs"):
         ab.evaluate_pilot_and_plan_budget(
             output_dir=out_dir,
             adaptive_meta={
@@ -2016,3 +2017,486 @@ def test_pilot_one_to_stage2_multi_seq_layout_and_real_generated_loader(
     )
     remaining_stems = sorted(p.stem for p in dm.predict_set.generated_paths)
     assert remaining_stems == ["target_3"]
+
+
+# ---------------------------------------------------------------------------
+# Pass-2 deep-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_sparse_reuse_cap_failed_pilot_at_cap_and_satisfied_hole_min_designs(
+    tmp_path: Path,
+) -> None:
+    def _make_configs(out_dir: Path, raw_dir: Path, design_dir: Path, bs: int, mult: int):
+        d_yaml = out_dir / "design.yaml"
+        omegaconf.OmegaConf.save(
+            omegaconf.OmegaConf.create(
+                {
+                    "output": str(raw_dir),
+                    "diffusion_samples": bs,
+                    "data": {
+                        "cfg": {
+                            "yaml_path": [str(tmp_path / "target.yaml")],
+                            "multiplicity": mult,
+                            "diffusion_samples": bs,
+                        }
+                    },
+                }
+            ),
+            d_yaml,
+        )
+        f_yaml = out_dir / "filtering.yaml"
+        omegaconf.OmegaConf.save(
+            omegaconf.OmegaConf.create(
+                {
+                    "_target_": "boltzgen.task.filter.filter.Filter",
+                    "design_dir": str(design_dir),
+                    "outdir": str(out_dir),
+                    "use_affinity": True,
+                    "from_inverse_folded": False,
+                    "filter_designfolding": False,
+                    "filter_cysteine": False,
+                }
+            ),
+            f_yaml,
+        )
+        return d_yaml, f_yaml
+
+    # 1. Sparse reuse {0, 1, 4} with pilot=2, max=4, bs=1 -> clamps to 3 batches (final {0,1,2,4}, 4 <= 4)
+    out_sparse = tmp_path / "sparse"
+    raw_s, des_s = _write_minimal_raw_and_analyzed(
+        out_sparse,
+        raw_indices_by_stem={"target": [0, 1, 4]},
+        analyzed_counts_by_stem={"target": (3, 1)},
+    )
+    d_s, f_s = _make_configs(out_sparse, raw_s, des_s, bs=1, mult=2)
+    plan_s = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_sparse,
+        adaptive_meta={
+            "pilot_designs": 2,
+            "target_passing_designs": 4,
+            "min_designs": 2,
+            "max_designs": 4,
+            "confidence": 0.5,
+        },
+        design_config_path=d_s,
+        filter_config_path=f_s,
+    )
+    assert plan_s.target_batches == 3
+    assert plan_s.additional_batches == 1
+    assert plan_s.effective_total_designs == 4
+    assert plan_s.capped_at_max is True
+    assert len({0, 1, 4} | set(range(plan_s.target_batches))) == 4
+
+    # 2. Failed pilot batch at cap {0, 1, 3} with pilot=4, max=4, bs=1 -> zero Stage-2 batches
+    out_cap = tmp_path / "pilot_at_cap"
+    raw_c, des_c = _write_minimal_raw_and_analyzed(
+        out_cap,
+        raw_indices_by_stem={"target": [0, 1, 3]},
+        analyzed_counts_by_stem={"target": (3, 1)},
+    )
+    d_c, f_c = _make_configs(out_cap, raw_c, des_c, bs=1, mult=4)
+    plan_c = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_cap,
+        adaptive_meta={
+            "pilot_designs": 4,
+            "target_passing_designs": 4,
+            "min_designs": 4,
+            "max_designs": 4,
+            "confidence": 0.5,
+        },
+        design_config_path=d_c,
+        filter_config_path=f_c,
+    )
+    assert plan_c.needs_expansion is False
+    assert plan_c.additional_batches == 0
+    assert plan_c.target_batches == 4
+
+    # 3. Already satisfied with a hole at index 15 (99/100 on disk, 60 pass >= 50) -> honors min_designs=100
+    out_hole = tmp_path / "satisfied_hole"
+    indices_99 = [i for i in range(100) if i != 15]
+    raw_h, des_h = _write_minimal_raw_and_analyzed(
+        out_hole,
+        raw_indices_by_stem={"target": indices_99},
+        analyzed_counts_by_stem={"target": (99, 60)},
+    )
+    d_h, f_h = _make_configs(out_hole, raw_h, des_h, bs=10, mult=10)
+    plan_h = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_hole,
+        adaptive_meta={
+            "pilot_designs": 100,
+            "target_passing_designs": 50,
+            "min_designs": 100,
+            "max_designs": 1000,
+            "confidence": 0.95,
+        },
+        design_config_path=d_h,
+        filter_config_path=f_h,
+    )
+    assert plan_h.needs_expansion is False
+    assert plan_h.target_batches == 10
+    assert plan_h.selected_num_designs == 100
+    assert plan_h.effective_total_designs == 100
+    summary = ab.format_adaptive_summary(plan_h, out_hole / ab.ADAPTIVE_BUDGET_FILENAME)
+    assert "pilot pool (100 designs) already meets target (100 designs" in summary
+
+
+def test_pass2_disallowed_suffixes_skip_offset_and_two_layer_ambiguous_stems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+
+    # Custom writer.file_suffix and data.cfg.skip_offset are rejected under --adaptive_budget
+    for step, override, pattern in [
+        ("design", "writer.file_suffix=_run", "writer.file_suffix"),
+        ("inverse_folding", "writer.file_suffix=_if", "writer.file_suffix"),
+        ("design", "data.cfg.skip_offset=-1", "skip_offset"),
+    ]:
+        args = _parse_configure_args(
+            tmp_path, "--adaptive_budget", "--config", step, override
+        )
+        with pytest.raises(ValueError, match=pattern):
+            cli.BinderDesignPipeline(args, tmp_path)
+
+    # Two-layer ambiguous stems (binder.yml + binder_0_1.yml) are rejected
+    cfg = omegaconf.OmegaConf.create(
+        {
+            "diffusion_samples": 1,
+            "data": {
+                "cfg": {
+                    "yaml_path": ["binder.yml", "binder_0_1.yml"],
+                    "multiplicity": 2,
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="Ambiguous design specification stems"):
+        ab.validate_adaptive_design_config(
+            cfg, ab.AdaptiveBudgetSettings(pilot_designs=2, min_designs=2, max_designs=10)
+        )
+
+
+def test_pass2_reuse_artifact_provenance_and_canonical_fingerprint_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    spec_path = tmp_path / "target.yaml"
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 50\n")
+    _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+
+    base_flags = [
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "4",
+        "--target_passing_designs",
+        "4",
+        "--max_designs",
+        "20",
+        "--adaptive_confidence",
+        "0.5",
+    ]
+    cli.configure_command(_parse_configure_args(tmp_path, *base_flags))
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+
+    # 1. Editing target.yaml content (same filename) then --reuse MUST be rejected
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 80\n")
+    with pytest.raises(ValueError, match="Cannot --reuse existing adaptive outputs"):
+        cli.configure_command(_parse_configure_args(tmp_path, *base_flags, "--reuse"))
+
+    # Restore target.yaml
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 50\n")
+
+    # 2. Switching design checkpoint on --reuse MUST be rejected
+    other_ckpt = tmp_path / "other.ckpt"
+    other_ckpt.touch()
+    with pytest.raises(ValueError, match="Cannot --reuse existing adaptive outputs"):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path, *base_flags, "--reuse", "--design_checkpoints", str(other_ckpt)
+            )
+        )
+
+    # 3. Changing folding.sampling_steps or analysis.delta_sasa_refolded MUST change fingerprint and reject stale reuse
+    with pytest.raises(ValueError, match="Cannot --reuse existing adaptive outputs"):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path, *base_flags, "--reuse", "--config", "folding", "sampling_steps=88"
+            )
+        )
+    with pytest.raises(ValueError, match="Cannot --reuse existing adaptive outputs"):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path,
+                *base_flags,
+                "--reuse",
+                "--config",
+                "analysis",
+                "delta_sasa_refolded=false",
+            )
+        )
+
+    # 4. Changing only hard filter / target_passing_designs on --reuse remains allowed
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_flags, "--reuse", "--refolding_rmsd_threshold", "2.0"
+        )
+    )
+    assert yaml.safe_load((out_dir / "steps.yaml").read_text())["adaptive_budget"]["resolved"] is False
+
+    # 5. Canonical fingerprint covers esmfold2 source_context_dir, folding sampling_steps, analysis flags
+    settings = ab.AdaptiveBudgetSettings(pilot_designs=10, min_designs=10, max_designs=100)
+    d_cfg = omegaconf.OmegaConf.create(
+        {"diffusion_samples": 1, "data": {"cfg": {"yaml_path": [str(spec_path)]}}}
+    )
+    f_cfg = omegaconf.OmegaConf.create({"use_affinity": False})
+    fold_a = omegaconf.OmegaConf.create({"sampling_steps": 200})
+    fold_b = omegaconf.OmegaConf.create({"sampling_steps": 88})
+    esm_a = omegaconf.OmegaConf.create({"seed": 0, "source_context_dir": None})
+    esm_b = omegaconf.OmegaConf.create({"seed": 0, "source_context_dir": "/tmp/ctx"})
+    ana_a = omegaconf.OmegaConf.create({"delta_sasa_refolded": True})
+    ana_b = omegaconf.OmegaConf.create({"delta_sasa_refolded": False})
+
+    fp0 = ab.adaptive_config_fingerprint(
+        settings,
+        f_cfg,
+        design_config=d_cfg,
+        folding_config=fold_a,
+        esmfold2_scoring_config=esm_a,
+        analysis_config=ana_a,
+    )
+    assert fp0 != ab.adaptive_config_fingerprint(
+        settings,
+        f_cfg,
+        design_config=d_cfg,
+        folding_config=fold_b,
+        esmfold2_scoring_config=esm_a,
+        analysis_config=ana_a,
+    )
+    assert fp0 != ab.adaptive_config_fingerprint(
+        settings,
+        f_cfg,
+        design_config=d_cfg,
+        folding_config=fold_a,
+        esmfold2_scoring_config=esm_b,
+        analysis_config=ana_a,
+    )
+    assert fp0 != ab.adaptive_config_fingerprint(
+        settings,
+        f_cfg,
+        design_config=d_cfg,
+        folding_config=fold_a,
+        esmfold2_scoring_config=esm_a,
+        analysis_config=ana_b,
+    )
+
+
+def test_pass2_partial_steps_transitions_and_resolved_managed_reuse_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    rec = _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+    base_flags = [
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "4",
+        "--target_passing_designs",
+        "4",
+        "--max_designs",
+        "20",
+        "--adaptive_confidence",
+        "0.5",
+    ]
+    cli.configure_command(_parse_configure_args(tmp_path, *base_flags))
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+
+    # 1. Partial --steps containing 'design' is rejected BEFORE mutating config/ or steps.yaml
+    steps_before = (out_dir / "steps.yaml").read_text()
+    with pytest.raises(ValueError, match="whenever 'design' is configured"):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path, *base_flags, "--reuse", "--steps", "design"
+            )
+        )
+    assert (out_dir / "steps.yaml").read_text() == steps_before
+
+    # 2. Editing config/stage2/design.yaml skip_existing=false is rejected on resolved execute
+    s2_design = out_dir / "config" / ab.ADAPTIVE_STAGE2_SUBDIR / "design.yaml"
+    dcfg = omegaconf.OmegaConf.load(s2_design)
+    dcfg.data.cfg.skip_existing = False
+    omegaconf.OmegaConf.save(dcfg, s2_design)
+    with pytest.raises(ValueError, match=r"must keep data\.cfg\.skip_existing=true"):
+        cli.execute_command(
+            cli.build_parser().parse_args(
+                ["execute", str(out_dir), "--no_subprocess", "--steps", "design"]
+            )
+        )
+    dcfg.data.cfg.skip_existing = True
+    omegaconf.OmegaConf.save(dcfg, s2_design)
+
+    # Editing config/stage2/folding.yaml skip_existing=false is also rejected
+    s2_fold = out_dir / "config" / ab.ADAPTIVE_STAGE2_SUBDIR / "folding.yaml"
+    fcfg = omegaconf.OmegaConf.load(s2_fold)
+    fcfg.data.skip_existing = False
+    omegaconf.OmegaConf.save(fcfg, s2_fold)
+    with pytest.raises(ValueError, match=r"must keep data\.skip_existing=true"):
+        cli.execute_command(
+            cli.build_parser().parse_args(
+                ["execute", str(out_dir), "--no_subprocess", "--steps", "folding"]
+            )
+        )
+    fcfg.data.skip_existing = True
+    omegaconf.OmegaConf.save(fcfg, s2_fold)
+
+    # 3. Repeated --adaptive_budget --reuse --steps filtering succeeds multiple times in a row!
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_flags, "--reuse", "--budget", "15", "--steps", "filtering"
+        )
+    )
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_flags, "--reuse", "--budget", "25", "--steps", "filtering"
+        )
+    )
+    calls_before = len(rec["calls"])
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+    assert [name for name, _ in rec["calls"][calls_before:]] == ["filtering"]
+
+    # 4. Non-adaptive --steps filtering followed by adaptive --reuse --steps filtering succeeds!
+    cli.configure_command(
+        _parse_configure_args(tmp_path, "--moldir", str(moldir), "--steps", "filtering")
+    )
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_flags, "--reuse", "--budget", "10", "--steps", "filtering"
+        )
+    )
+
+    # 5. Adaptive --reuse --steps filtering with changed hard filter threshold is rejected
+    with pytest.raises(
+        ValueError, match=r"when no matching resolved adaptive_budget\.json exists"
+    ):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path,
+                *base_flags,
+                "--reuse",
+                "--refolding_rmsd_threshold",
+                "1.5",
+                "--steps",
+                "filtering",
+            )
+        )
+
+
+def test_pass2_orphan_if_file_without_raw_parent_and_non_adaptive_zero_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+
+    # 1. Orphan inverse-folded structure target_99_1.cif with no raw parent target_99 is rejected
+    raw_dir = tmp_path / "intermediate_designs"
+    if_dir = tmp_path / "intermediate_designs_inverse_folded"
+    raw_dir.mkdir()
+    if_dir.mkdir()
+    for i in range(4):
+        (raw_dir / f"target_{i}.cif").write_text(f"raw {i}")
+        np.savez(raw_dir / f"target_{i}.npz", design_mask=np.ones(4))
+        (if_dir / f"target_{i}.cif").write_text(f"if {i}")
+        np.savez(if_dir / f"target_{i}.npz", design_mask=np.ones(4))
+    (if_dir / "target_99_1.cif").write_text("stale orphan")
+    np.savez(if_dir / "target_99_1.npz", design_mask=np.ones(4))
+
+    with pytest.raises(ValueError, match="Incompatible or orphan inverse-folded outputs"):
+        ab.validate_existing_inverse_fold_layout(
+            raw_design_dir=raw_dir,
+            if_design_dir=if_dir,
+            yaml_paths=[str(tmp_path / "target.yaml")],
+            sequences_per_backbone=1,
+        )
+
+    # 2. Non-adaptive --num_designs 0 --reuse (with design enabled) preserves baseline behavior
+    args_zero = _parse_configure_args(tmp_path, "--num_designs", "0", "--reuse")
+    pipeline = cli.BinderDesignPipeline(args_zero, tmp_path)
+    assert pipeline.num_batches == 0
+    design_cfg = next(s for s in pipeline.steps if s.name == "design").get_config()
+    assert design_cfg.data.cfg.multiplicity == 0
+
+
+def test_filter_fingerprint_metrics_match_real_filter_across_all_protocols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hydra
+
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+
+    ckpt = tmp_path / "dummy.ckpt"
+    ckpt.touch()
+    for protocol in cli.protocol_configs:
+        out_dir = tmp_path / f"proto_{protocol}"
+        args = cli.build_parser().parse_args(
+            [
+                "configure",
+                str(tmp_path / "target.yaml"),
+                "--output",
+                str(out_dir),
+                "--protocol",
+                protocol,
+                "--design_checkpoints",
+                str(ckpt),
+                "--inverse_fold_checkpoint",
+                str(ckpt),
+                "--solublempnn_checkpoint",
+                str(ckpt),
+                "--folding_checkpoint",
+                str(ckpt),
+                "--affinity_checkpoint",
+                str(ckpt),
+                "--devices",
+                "1",
+                "--use_kernels",
+                "false",
+                "--adaptive_budget",
+                "--pilot_designs",
+                "4",
+            ]
+        )
+        pipeline = cli.BinderDesignPipeline(args, tmp_path)
+        filter_cfg = pipeline.filtering_step.get_config()
+        fp_state = ab._normalized_filter_fingerprint_state(filter_cfg)
+        real_filter = hydra.utils.instantiate(filter_cfg, outdir=str(out_dir))
+        real_metrics = {str(k): float(v) for k, v in real_filter.metrics.items()}
+        assert fp_state["metrics"] == real_metrics, f"Mismatch for protocol {protocol}"
