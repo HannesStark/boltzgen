@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import random
+from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
@@ -30,7 +30,6 @@ from boltzgen.task.esmfold2.contract import (
 )
 from boltzgen.task.predict.data_from_yaml import _completed_sample_prefix
 from boltzgen.task.task import Task
-
 
 # ---------------------------------------------------------------------------
 # Unit tests: statistical estimator and stem matching
@@ -593,7 +592,7 @@ def test_end_to_end_adaptive_expansion_and_reuse(
     monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
     monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
-    monkeypatch.setattr(cli, "_query_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
 
     moldir = tmp_path / "mols"
     moldir.mkdir()
@@ -642,17 +641,23 @@ def test_end_to_end_adaptive_expansion_and_reuse(
     # Filtering ran ONCE on all 30 designs
     assert rec["filter_counts"] == [30]
 
-    # Stage 2 configs persisted with reuse enabled and resolved steps.yaml
-    design_cfg = omegaconf.OmegaConf.load(out_dir / "config" / "design.yaml")
+    # Pilot config stays immutable while Stage 2 configs live under config/stage2/
+    pilot_design_cfg = omegaconf.OmegaConf.load(out_dir / "config" / "design.yaml")
+    assert pilot_design_cfg.data.cfg.multiplicity == 5
+    assert pilot_design_cfg.data.cfg.skip_existing is False
+
+    stage2_dir = out_dir / "config" / ab.ADAPTIVE_STAGE2_SUBDIR
+    design_cfg = omegaconf.OmegaConf.load(stage2_dir / "design.yaml")
     assert design_cfg.data.cfg.multiplicity == 15
     assert design_cfg.data.cfg.skip_existing is True
-    assert omegaconf.OmegaConf.load(out_dir / "config" / "folding.yaml").data.skip_existing is True
-    assert omegaconf.OmegaConf.load(out_dir / "config" / "affinity.yaml").data.skip_existing is True
-    assert omegaconf.OmegaConf.load(out_dir / "config" / "analysis.yaml").data.skip_existing is True
+    assert omegaconf.OmegaConf.load(stage2_dir / "folding.yaml").data.skip_existing is True
+    assert omegaconf.OmegaConf.load(stage2_dir / "affinity.yaml").data.skip_existing is True
+    assert omegaconf.OmegaConf.load(stage2_dir / "analysis.yaml").data.skip_existing is True
 
     steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
     assert steps_data["adaptive_budget"]["resolved"] is True
     assert steps_data["adaptive_budget"]["selected_num_designs"] == 30
+    assert steps_data["steps"][0]["config_file"] == "config/stage2/design.yaml"
 
     # Re-running execute on resolved config does NOT re-estimate or regenerate anything
     prev_gen_count = len(rec["generated_ids"])
@@ -677,7 +682,7 @@ def test_end_to_end_adaptive_skips_stage2_when_pilot_suffices(
     monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
     monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
-    monkeypatch.setattr(cli, "_query_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
 
     moldir = tmp_path / "mols"
     moldir.mkdir()
@@ -727,7 +732,7 @@ def test_end_to_end_polymer_esmfold2_and_rng_isolation(
     monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
     monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
-    monkeypatch.setattr(cli, "_query_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
     monkeypatch.setattr(
         "boltzgen.task.esmfold2.runtime.resolve_python",
         lambda python, require_cuda=True: Path("/fake/python"),
@@ -801,10 +806,12 @@ def test_end_to_end_polymer_esmfold2_and_rng_isolation(
     assert not (out_dir / "final_ranked_designs").exists()
     assert rec["filter_counts"] == []
 
-    # Polymer protocol Stage 2 sets esmfold2_scoring.reuse=True and keeps analysis.data.skip_existing=False
-    assert omegaconf.OmegaConf.load(out_dir / "config" / "esmfold2_scoring.yaml").reuse is True
+    # Polymer protocol Stage 2 keeps pilot config immutable and writes Stage 2 under config/stage2/
+    assert omegaconf.OmegaConf.load(out_dir / "config" / "esmfold2_scoring.yaml").reuse is False
+    stage2_dir = out_dir / "config" / ab.ADAPTIVE_STAGE2_SUBDIR
+    assert omegaconf.OmegaConf.load(stage2_dir / "esmfold2_scoring.yaml").reuse is True
     assert (
-        omegaconf.OmegaConf.load(out_dir / "config" / "analysis.yaml").data.skip_existing
+        omegaconf.OmegaConf.load(stage2_dir / "analysis.yaml").data.skip_existing
         is False
     )
     receipt = json.loads((out_dir / ab.ADAPTIVE_BUDGET_FILENAME).read_text())
@@ -818,7 +825,7 @@ def test_end_to_end_multi_target_governed_by_hardest_target(
     monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
     monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
-    monkeypatch.setattr(cli, "_query_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
 
     moldir = tmp_path / "mols"
     moldir.mkdir()
@@ -890,7 +897,7 @@ def test_configure_reuse_respects_fingerprint_and_fresh_run_clears_stale_receipt
     monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
     monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
     monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
-    monkeypatch.setattr(cli, "_query_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
 
     moldir = tmp_path / "mols"
     moldir.mkdir()
@@ -930,21 +937,30 @@ def test_configure_reuse_respects_fingerprint_and_fresh_run_clears_stale_receipt
     assert steps_data["adaptive_budget"]["selected_num_designs"] == 30
     assert omegaconf.OmegaConf.load(out_dir / "config" / "design.yaml").data.cfg.multiplicity == 15
 
-    # 2. --reuse with changed hard filter threshold invalidates cached decision -> unresolved
+    # 2. --reuse with changed hard filter threshold invalidates cached decision & removes stale receipt
     cli.configure_command(
         _parse_configure_args(
             tmp_path, *base_flags, "--reuse", "--refolding_rmsd_threshold", "2.0"
         )
     )
+    assert not (out_dir / ab.ADAPTIVE_BUDGET_FILENAME).exists()
     steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
     assert steps_data["adaptive_budget"]["resolved"] is False
     assert omegaconf.OmegaConf.load(out_dir / "config" / "design.yaml").data.cfg.multiplicity == 5
 
-    # 3. Fresh run (no --reuse) deletes stale adaptive_budget.json and starts unresolved
-    assert (out_dir / ab.ADAPTIVE_BUDGET_FILENAME).is_file()
-    cli.configure_command(_parse_configure_args(tmp_path, *base_flags))
-    assert not (out_dir / ab.ADAPTIVE_BUDGET_FILENAME).exists()
-    steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
+    # 3. Fresh run (no --reuse) into a directory with existing design outputs is rejected
+    with pytest.raises(ValueError, match="already contains existing design"):
+        cli.configure_command(_parse_configure_args(tmp_path, *base_flags))
+
+    # 4. Fresh run into a directory with only a stale adaptive_budget.json (no designs) removes it
+    clean_out = tmp_path / "clean_out"
+    clean_out.mkdir()
+    (clean_out / ab.ADAPTIVE_BUDGET_FILENAME).write_text('{"status": "resolved"}')
+    fresh_args = _parse_configure_args(tmp_path, *base_flags)
+    fresh_args.output = clean_out
+    cli.configure_command(fresh_args)
+    assert not (clean_out / ab.ADAPTIVE_BUDGET_FILENAME).exists()
+    steps_data = yaml.safe_load((clean_out / "steps.yaml").read_text())
     assert steps_data["adaptive_budget"]["resolved"] is False
 
 
@@ -1037,3 +1053,966 @@ def test_padding_transition_between_pilot_and_stage2_reuses_exact_prefix(
         [str(tmp_path / "target.yaml")], design_dir, multiplicity=100, diffusion_samples=10
     )
     assert completed == 10
+
+
+# ---------------------------------------------------------------------------
+# Deep-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_batch_rounding_never_exceeds_max_designs_and_rejects_unfit_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+
+    # pilot=10, max=11, bs=10, zero passes -> stays at 1 batch (10 <= 11), never 20
+    settings = ab.AdaptiveBudgetSettings(
+        pilot_designs=10,
+        target_passing_designs=5,
+        min_designs=10,
+        max_designs=11,
+        confidence=0.95,
+    )
+    est = ab.estimate_target_budget(
+        target="tight",
+        pilot_backbones=10,
+        analyzed_designs=10,
+        unique_designs=10,
+        passing_designs=0,
+        settings=settings,
+        diffusion_batch_size=10,
+    )
+    assert est.target_batches == 1
+    assert est.effective_total_designs == 10
+    assert est.selected_num_designs == 10
+    assert est.capped_at_max is True
+
+    # pilot=10, max=25, bs=10, 20% pass rate, target 6 -> uncapped 30 capped to 20 <= 25
+    settings2 = ab.AdaptiveBudgetSettings(
+        pilot_designs=10,
+        target_passing_designs=6,
+        min_designs=10,
+        max_designs=25,
+        confidence=0.5,
+    )
+    est2 = ab.estimate_target_budget(
+        target="cap25",
+        pilot_backbones=10,
+        analyzed_designs=10,
+        unique_designs=10,
+        passing_designs=2,
+        settings=settings2,
+        diffusion_batch_size=10,
+    )
+    assert est2.target_batches == 2
+    assert est2.effective_total_designs == 20
+    assert est2.capped_at_max is True
+
+    # Explicit --diffusion_batch_size where rounded pilot exceeds --max_designs -> rejected
+    bad_args = _parse_configure_args(
+        tmp_path,
+        "--adaptive_budget",
+        "--pilot_designs",
+        "11",
+        "--max_designs",
+        "15",
+        "--diffusion_batch_size",
+        "10",
+    )
+    with pytest.raises(ValueError, match="cannot fit the batch-rounded pilot"):
+        cli.BinderDesignPipeline(bad_args, tmp_path)
+
+    # Auto diffusion_batch_size falls back to 1 when 10 cannot fit pilot=105, max=105
+    auto_args = _parse_configure_args(
+        tmp_path,
+        "--adaptive_budget",
+        "--pilot_designs",
+        "105",
+        "--max_designs",
+        "105",
+    )
+    pipeline = cli.BinderDesignPipeline(auto_args, tmp_path)
+    assert pipeline.diffusion_batch_size == 1
+    assert pipeline.num_batches == 105
+
+
+def test_nested_config_overrides_and_edited_configs_cannot_bypass_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    # Nested dict and bracket OmegaConf overrides on design are caught
+    for step, override in [
+        ("design", "data.cfg={multiplicity: 35}"),
+        ("design", "data.cfg[multiplicity]=35"),
+        ("design", "data.cfg.skip_existing=false"),
+        ("folding", "data.skip_existing=false"),
+        ("esmfold2_scoring", "reuse=false"),
+    ]:
+        args = _parse_configure_args(
+            tmp_path, "--adaptive_budget", "--config", step, override
+        )
+        with pytest.raises(ValueError, match="cannot be combined with"):
+            cli.BinderDesignPipeline(args, tmp_path)
+
+    # AdaptiveBudgetSettings validates bounds directly (catches edited steps.yaml)
+    with pytest.raises(ValueError, match="max_designs"):
+        ab.AdaptiveBudgetSettings(
+            pilot_designs=10, target_passing_designs=10, min_designs=10, max_designs=0
+        )
+    with pytest.raises(ValueError, match="max_designs"):
+        ab.AdaptiveBudgetSettings(
+            pilot_designs=10, target_passing_designs=10, min_designs=50, max_designs=20
+        )
+
+    # Editing config/design.yaml multiplicity past max_designs fails before Stage 1 runs
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path,
+            "--moldir",
+            str(moldir),
+            "--adaptive_budget",
+            "--pilot_designs",
+            "4",
+            "--max_designs",
+            "20",
+        )
+    )
+    out_dir = tmp_path / "out"
+    design_yaml = out_dir / "config" / "design.yaml"
+    dcfg = omegaconf.OmegaConf.load(design_yaml)
+    dcfg.data.cfg.multiplicity = 35
+    omegaconf.OmegaConf.save(dcfg, design_yaml)
+
+    exec_args = cli.build_parser().parse_args(
+        ["execute", str(out_dir), "--no_subprocess"]
+    )
+    with pytest.raises(ValueError, match="exceeds adaptive max_designs"):
+        cli.execute_command(exec_args)
+
+    # Editing config/inverse_folding.yaml multiplicity to 0 is rejected (not coerced to 1)
+    dcfg.data.cfg.multiplicity = 4
+    omegaconf.OmegaConf.save(dcfg, design_yaml)
+    if_yaml = out_dir / "config" / "inverse_folding.yaml"
+    ifcfg = omegaconf.OmegaConf.load(if_yaml)
+    ifcfg.data.cfg.multiplicity = 0
+    omegaconf.OmegaConf.save(ifcfg, if_yaml)
+    with pytest.raises(ValueError, match=r"inverse_folding data\.cfg\.multiplicity"):
+        cli.execute_command(exec_args)
+
+
+def test_exact_integer_ceiling_at_point_estimate_and_capped_summary_wording(
+    tmp_path: Path,
+) -> None:
+    # 9/500 passing, goal 18, confidence 0.5 -> exactly 500 more (1000 total, NOT 1010)
+    est1 = ab.estimate_target_budget(
+        target="exact1",
+        pilot_backbones=500,
+        analyzed_designs=500,
+        unique_designs=500,
+        passing_designs=9,
+        settings=ab.AdaptiveBudgetSettings(
+            pilot_designs=500,
+            target_passing_designs=18,
+            min_designs=500,
+            max_designs=60000,
+            confidence=0.5,
+        ),
+        diffusion_batch_size=10,
+    )
+    assert est1.selected_num_designs == 1000
+    assert est1.effective_total_designs == 1000
+
+    # 7/10 passing, goal 28, confidence 0.5 -> exactly 30 more (40 total, NOT 50)
+    est2 = ab.estimate_target_budget(
+        target="exact2",
+        pilot_backbones=10,
+        analyzed_designs=10,
+        unique_designs=10,
+        passing_designs=7,
+        settings=ab.AdaptiveBudgetSettings(
+            pilot_designs=10,
+            target_passing_designs=28,
+            min_designs=10,
+            max_designs=60000,
+            confidence=0.5,
+        ),
+        diffusion_batch_size=10,
+    )
+    assert est2.selected_num_designs == 40
+    assert est2.effective_total_designs == 40
+
+    # Capped miss summary must report cap exhaustion + shortfall, not "already meets target"
+    capped_settings = ab.AdaptiveBudgetSettings(
+        pilot_designs=10,
+        target_passing_designs=100,
+        min_designs=10,
+        max_designs=10,
+        confidence=0.95,
+    )
+    capped_est = ab.estimate_target_budget(
+        target="hard",
+        pilot_backbones=10,
+        analyzed_designs=10,
+        unique_designs=10,
+        passing_designs=2,
+        settings=capped_settings,
+        diffusion_batch_size=10,
+    )
+    plan = ab.AdaptiveBudgetPlan(
+        config_fingerprint="abc",
+        settings=capped_settings,
+        pilot_actual_designs=10,
+        pilot_batches=1,
+        existing_batches=1,
+        diffusion_batch_size=10,
+        sequences_per_backbone=1,
+        selected_num_designs=10,
+        target_batches=1,
+        effective_total_designs=10,
+        additional_batches=0,
+        additional_designs=0,
+        needs_expansion=False,
+        capped_at_max=True,
+        governing_target="hard",
+        per_target={"hard": capped_est},
+        filters=[],
+    )
+    summary = ab.format_adaptive_summary(plan, tmp_path / "adaptive_budget.json")
+    assert "already meets target" not in summary
+    assert "reached max_designs cap" in summary
+    assert "shortfall=98" in summary
+
+
+def test_infer_design_stem_supports_numeric_yml_and_writer_suffix() -> None:
+    assert ab.infer_design_stem("binder_1_000", ["binder_1"]) == "binder_1"
+    assert ab.infer_design_stem("binder_1_000_0", ["binder_1"]) == "binder_1"
+    assert ab.infer_design_stem("binder_1_000", ["binder", "binder_1"]) == "binder_1"
+    assert (
+        ab.infer_design_stem("a_0_run", ["a"], design_file_suffix="_run") == "a"
+    )
+    assert (
+        ab.infer_design_stem("a_0_run_0", ["a"], design_file_suffix="_run") == "a"
+    )
+    assert (
+        ab.infer_design_stem(
+            "a_0_run_0_if",
+            ["a"],
+            design_file_suffix="_run",
+            inverse_fold_file_suffix="_if",
+        )
+        == "a"
+    )
+
+    # Ambiguous multi-target stems (binder + binder_1) rejected during design validation
+    cfg = omegaconf.OmegaConf.create(
+        {
+            "diffusion_samples": 1,
+            "data": {"cfg": {"yaml_path": ["binder.yml", "binder_1.yml"], "multiplicity": 2}},
+        }
+    )
+    with pytest.raises(ValueError, match="Ambiguous design specification stems"):
+        ab.validate_adaptive_design_config(
+            cfg, ab.AdaptiveBudgetSettings(pilot_designs=2, min_designs=2, max_designs=10)
+        )
+
+
+def _write_minimal_raw_and_analyzed(
+    out_dir: Path,
+    *,
+    raw_indices_by_stem: dict[str, list[int]],
+    analyzed_counts_by_stem: dict[str, tuple[int, int]],
+    skip_inverse_folding: bool = True,
+) -> tuple[Path, Path]:
+    raw_dir = out_dir / "intermediate_designs"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    design_dir = raw_dir if skip_inverse_folding else out_dir / "intermediate_designs_inverse_folded"
+    design_dir.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for stem, indices in raw_indices_by_stem.items():
+        total_raw = max(indices) + 1 if indices else 1
+        num_digits = len(str(max(total_raw - 1, 1)))
+        for idx in indices:
+            name = f"{stem}_{idx:0{num_digits}d}"
+            (raw_dir / f"{name}.cif").write_text(f"cif {name}")
+            np.savez(raw_dir / f"{name}.npz", design_mask=np.ones(4))
+            if not skip_inverse_folding:
+                (design_dir / f"{name}.cif").write_text(f"if {name}")
+                np.savez(design_dir / f"{name}.npz", design_mask=np.ones(4))
+
+        n_analyzed, n_passing = analyzed_counts_by_stem[stem]
+        for pos, idx in enumerate(indices[:n_analyzed]):
+            name = f"{stem}_{idx:0{num_digits}d}"
+            passes = pos < n_passing
+            rows.append(
+                {
+                    "id": name,
+                    "file_name": f"{name}.cif",
+                    "designed_sequence": f"SEQ{stem}{idx:05d}",
+                    "bb_rmsd": 1.0 if passes else 5.0,
+                    "bb_rmsd_design": 1.0 if passes else 5.0,
+                    "rmsd": 1.0 if passes else 5.0,
+                    "rmsd_design": 1.0 if passes else 5.0,
+                    "designfolding-bb_rmsd": 1.0 if passes else 5.0,
+                    "designfolding-rmsd": 1.0 if passes else 5.0,
+                    "min_interaction_pae": 1.0,
+                    "min_design_to_target_pae": 1.0,
+                    "design_to_target_iptm": 0.8 if passes else 0.1,
+                    "design_ptm": 0.8 if passes else 0.1,
+                    "affinity_probability_binary1": 0.8 if passes else 0.1,
+                    "plip_hbonds_refolded": 3.0,
+                    "plip_saltbridge_refolded": 1.0,
+                    "delta_sasa_refolded": 800.0,
+                    "plip_hbonds": 3.0,
+                    "plip_saltbridge": 1.0,
+                    "delta_sasa_original": 800.0,
+                    "ALA_fraction": 0.1,
+                    "GLY_fraction": 0.1,
+                    "GLU_fraction": 0.1,
+                    "LEU_fraction": 0.1,
+                    "VAL_fraction": 0.1,
+                    "CYS_fraction": 0.0,
+                }
+            )
+    pd.DataFrame(rows).to_csv(design_dir / "aggregate_metrics_analyze.csv", index=False)
+    return raw_dir, design_dir
+
+
+def test_reused_pool_with_failed_folds_and_holes_uses_on_disk_inventory(
+    tmp_path: Path,
+) -> None:
+    # Case 1: 200 completed raw backbones on disk, 150 analyzed (50 failed folds), 80 passing
+    out1 = tmp_path / "run_failed_folds"
+    raw_dir, design_dir = _write_minimal_raw_and_analyzed(
+        out1,
+        raw_indices_by_stem={"target": list(range(200))},
+        analyzed_counts_by_stem={"target": (150, 80)},
+    )
+    design_yaml = out1 / "design.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "output": str(raw_dir),
+                "diffusion_samples": 10,
+                "data": {
+                    "cfg": {
+                        "yaml_path": [str(tmp_path / "target.yaml")],
+                        "multiplicity": 10,
+                        "diffusion_samples": 10,
+                    }
+                },
+            }
+        ),
+        design_yaml,
+    )
+    filter_yaml = out1 / "filtering.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "_target_": "boltzgen.task.filter.filter.Filter",
+                "design_dir": str(design_dir),
+                "outdir": str(out1),
+                "use_affinity": True,
+                "from_inverse_folded": False,
+                "filter_designfolding": False,
+                "filter_cysteine": False,
+            }
+        ),
+        filter_yaml,
+    )
+    plan = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out1,
+        adaptive_meta={
+            "pilot_designs": 100,
+            "target_passing_designs": 100,
+            "min_designs": 100,
+            "max_designs": 1000,
+            "confidence": 0.5,
+        },
+        design_config_path=design_yaml,
+        filter_config_path=filter_yaml,
+    )
+    est = plan.per_target["target"]
+    assert est.existing_backbones == 200
+    assert est.raw_pass_rate == pytest.approx(0.4)
+    assert plan.selected_num_designs == 250
+    assert plan.target_batches == 25
+    assert plan.existing_batches == 20
+    assert plan.needs_expansion is True
+    assert plan.additional_batches == 5
+    assert plan.additional_designs == 50
+
+    # Case 2: Holes in raw IDs {0, 1, 3} with bs=2 -> completed_batches=1, additional_batches=2
+    out2 = tmp_path / "run_holes"
+    raw_dir2, design_dir2 = _write_minimal_raw_and_analyzed(
+        out2,
+        raw_indices_by_stem={"target": [0, 1, 3]},
+        analyzed_counts_by_stem={"target": (3, 2)},
+    )
+    design_yaml2 = out2 / "design.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "output": str(raw_dir2),
+                "diffusion_samples": 2,
+                "data": {
+                    "cfg": {
+                        "yaml_path": [str(tmp_path / "target.yaml")],
+                        "multiplicity": 2,
+                        "diffusion_samples": 2,
+                    }
+                },
+            }
+        ),
+        design_yaml2,
+    )
+    filter_yaml2 = out2 / "filtering.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "_target_": "boltzgen.task.filter.filter.Filter",
+                "design_dir": str(design_dir2),
+                "outdir": str(out2),
+                "use_affinity": True,
+                "from_inverse_folded": False,
+                "filter_designfolding": False,
+                "filter_cysteine": False,
+            }
+        ),
+        filter_yaml2,
+    )
+    plan2 = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out2,
+        adaptive_meta={
+            "pilot_designs": 4,
+            "target_passing_designs": 3,
+            "min_designs": 4,
+            "max_designs": 20,
+            "confidence": 0.5,
+        },
+        design_config_path=design_yaml2,
+        filter_config_path=filter_yaml2,
+    )
+    assert plan2.existing_batches == 1
+    assert plan2.target_batches == 3
+    assert plan2.additional_batches == 2
+    assert plan2.additional_designs == 4
+
+
+def test_asymmetric_multi_target_reuse_does_not_expand_from_satisfied_target(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "asym"
+    raw_dir, design_dir = _write_minimal_raw_and_analyzed(
+        out_dir,
+        raw_indices_by_stem={
+            "target_a": list(range(1000)),
+            "target_b": list(range(100)),
+        },
+        analyzed_counts_by_stem={
+            "target_a": (1000, 600),
+            "target_b": (100, 80),
+        },
+    )
+    design_yaml = out_dir / "design.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "output": str(raw_dir),
+                "diffusion_samples": 10,
+                "data": {
+                    "cfg": {
+                        "yaml_path": [
+                            str(tmp_path / "target_a.yaml"),
+                            str(tmp_path / "target_b.yaml"),
+                        ],
+                        "multiplicity": 10,
+                        "diffusion_samples": 10,
+                    }
+                },
+            }
+        ),
+        design_yaml,
+    )
+    filter_yaml = out_dir / "filtering.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "_target_": "boltzgen.task.filter.filter.Filter",
+                "design_dir": str(design_dir),
+                "outdir": str(out_dir),
+                "use_affinity": True,
+                "from_inverse_folded": False,
+                "filter_designfolding": False,
+                "filter_cysteine": False,
+            }
+        ),
+        filter_yaml,
+    )
+
+    # Subcase A: both targets already meet target_passing=50 -> target_batches stays at shared prefix 10
+    plan_a = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_dir,
+        adaptive_meta={
+            "pilot_designs": 100,
+            "target_passing_designs": 50,
+            "min_designs": 100,
+            "max_designs": 1000,
+            "confidence": 0.5,
+        },
+        design_config_path=design_yaml,
+        filter_config_path=filter_yaml,
+    )
+    assert plan_a.needs_expansion is False
+    assert plan_a.target_batches == 10
+    assert plan_a.effective_total_designs == 100
+    assert plan_a.additional_designs == 0
+
+    # Subcase B: target_a already meets 500, target_b needs 625 -> target_b governs (63 batches, not 100!)
+    plan_b = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_dir,
+        adaptive_meta={
+            "pilot_designs": 100,
+            "target_passing_designs": 500,
+            "min_designs": 100,
+            "max_designs": 1000,
+            "confidence": 0.5,
+        },
+        design_config_path=design_yaml,
+        filter_config_path=filter_yaml,
+    )
+    assert plan_b.governing_target == "target_b"
+    assert plan_b.selected_num_designs == 625
+    assert plan_b.target_batches == 63
+    assert plan_b.additional_batches == 53
+    assert plan_b.additional_designs == 530
+    assert plan_b.needs_expansion is True
+
+
+def test_interrupted_stage2_handoff_recovers_without_doubling_pilot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    rec = _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+
+    cfg_args = _parse_configure_args(
+        tmp_path,
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "4",
+        "--target_passing_designs",
+        "4",
+        "--max_designs",
+        "20",
+        "--adaptive_confidence",
+        "0.5",
+        "--diffusion_batch_size",
+        "2",
+    )
+    cli.configure_command(cfg_args)
+    out_dir = tmp_path / "out"
+
+    # Inject I/O failure right before replacing steps.yaml
+    real_save_yaml = ab._atomic_save_yaml
+    fail_once = {"triggered": False}
+
+    def flaky_save_yaml(data, path):
+        if not fail_once["triggered"]:
+            fail_once["triggered"] = True
+            raise OSError("simulated crash before steps.yaml swap")
+        return real_save_yaml(data, path)
+
+    monkeypatch.setattr(ab, "_atomic_save_yaml", flaky_save_yaml)
+
+    exec_args = cli.build_parser().parse_args(
+        ["execute", str(out_dir), "--no_subprocess"]
+    )
+    with pytest.raises(OSError, match="simulated crash"):
+        cli.execute_command(exec_args)
+
+    # Pilot config MUST still be untouched (multiplicity=2), steps.yaml still unresolved
+    assert omegaconf.OmegaConf.load(out_dir / "config" / "design.yaml").data.cfg.multiplicity == 2
+    assert yaml.safe_load((out_dir / "steps.yaml").read_text())["adaptive_budget"]["resolved"] is False
+    assert (out_dir / ab.ADAPTIVE_BUDGET_FILENAME).is_file()
+    assert len(rec["generated_ids"]) == 4
+
+    # Retry execute -> recovers original decision (8 total, NOT 16!) and generates only 4 more
+    cli.execute_command(exec_args)
+    receipt = json.loads((out_dir / ab.ADAPTIVE_BUDGET_FILENAME).read_text())
+    assert receipt["decision"]["selected_num_designs"] == 8
+    assert len(rec["generated_ids"]) == 8
+    assert rec["filter_counts"] == [8]
+    assert yaml.safe_load((out_dir / "steps.yaml").read_text())["adaptive_budget"]["resolved"] is True
+
+
+def test_fingerprint_tracks_overrides_dedup_metrics_scoring_and_normalized_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+
+    # --config inverse_folding data.cfg.multiplicity=2 matches on --reuse
+    base_if_override = [
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "4",
+        "--target_passing_designs",
+        "4",
+        "--max_designs",
+        "20",
+        "--adaptive_confidence",
+        "0.5",
+        "--config",
+        "inverse_folding",
+        "data.cfg.multiplicity=2",
+    ]
+    cli.configure_command(_parse_configure_args(tmp_path, *base_if_override))
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+    receipt = json.loads((out_dir / ab.ADAPTIVE_BUDGET_FILENAME).read_text())
+    assert receipt["parameters"]["sequences_per_backbone"] == 2
+
+    # Identical --reuse (plus explicit default --filter_biased true) hits the cache!
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_if_override, "--reuse", "--filter_biased", "true"
+        )
+    )
+    steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
+    assert steps_data["adaptive_budget"]["resolved"] is True
+
+    # Changing --metrics_override (which affects duplicate selection) invalidates the cache
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path,
+            *base_if_override,
+            "--reuse",
+            "--metrics_override",
+            "design_ptm=4",
+        )
+    )
+    steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
+    assert steps_data["adaptive_budget"]["resolved"] is False
+
+    # Unit check: ESMFold2 scoring seed & YAML path identity change fingerprint
+    settings = ab.AdaptiveBudgetSettings(pilot_designs=10, min_designs=10, max_designs=100)
+    d1 = omegaconf.OmegaConf.create(
+        {"diffusion_samples": 1, "data": {"cfg": {"yaml_path": [str(tmp_path / "a" / "t.yaml")]}}}
+    )
+    d2 = omegaconf.OmegaConf.create(
+        {"diffusion_samples": 1, "data": {"cfg": {"yaml_path": [str(tmp_path / "b" / "t.yaml")]}}}
+    )
+    fcfg = omegaconf.OmegaConf.create({"use_affinity": False})
+    esm1 = omegaconf.OmegaConf.create({"seed": 0, "scoring_mode": "binder"})
+    esm2 = omegaconf.OmegaConf.create({"seed": 42, "scoring_mode": "binder"})
+    fp_base = ab.adaptive_config_fingerprint(
+        settings, fcfg, design_config=d1, esmfold2_scoring_config=esm1
+    )
+    fp_other_yaml = ab.adaptive_config_fingerprint(
+        settings, fcfg, design_config=d2, esmfold2_scoring_config=esm1
+    )
+    fp_other_seed = ab.adaptive_config_fingerprint(
+        settings, fcfg, design_config=d1, esmfold2_scoring_config=esm2
+    )
+    assert fp_base != fp_other_yaml
+    assert fp_base != fp_other_seed
+
+
+def test_resolved_execute_detects_edited_filter_and_filtering_only_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    rec = _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+
+    base_flags = [
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "4",
+        "--target_passing_designs",
+        "4",
+        "--max_designs",
+        "20",
+        "--adaptive_confidence",
+        "0.5",
+    ]
+    cli.configure_command(_parse_configure_args(tmp_path, *base_flags))
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+
+    # 1. --adaptive_budget --reuse --steps filtering --budget 15 works when resolved receipt matches
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_flags, "--reuse", "--budget", "15", "--steps", "filtering"
+        )
+    )
+    steps_data = yaml.safe_load((out_dir / "steps.yaml").read_text())
+    assert [s["name"] for s in steps_data["steps"]] == ["filtering"]
+    assert steps_data["adaptive_budget"]["resolved"] is True
+
+    # Restore full resolved manifest via --reuse
+    cli.configure_command(_parse_configure_args(tmp_path, *base_flags, "--reuse"))
+
+    # 2. Non-adaptive configure --steps filtering preserves adaptive_budget.json
+    cli.configure_command(
+        _parse_configure_args(tmp_path, "--moldir", str(moldir), "--steps", "filtering")
+    )
+    assert (out_dir / ab.ADAPTIVE_BUDGET_FILENAME).is_file()
+
+    # Restore full resolved manifest, then edit config/filtering.yaml threshold
+    cli.configure_command(_parse_configure_args(tmp_path, *base_flags, "--reuse"))
+    f_yaml = out_dir / "config" / "filtering.yaml"
+    f_cfg = omegaconf.OmegaConf.load(f_yaml)
+    f_cfg.refolding_rmsd_threshold = 0.5
+    omegaconf.OmegaConf.save(f_cfg, f_yaml)
+
+    # 3. Full execute on resolved manifest rejects edited filter config
+    with pytest.raises(ValueError, match="no longer match the resolved adaptive_budget"):
+        cli.execute_command(
+            cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+        )
+
+    # 4. Deliberate execute --steps filtering succeeds even with edited filter AND missing design.yaml!
+    (out_dir / "config" / "design.yaml").unlink()
+    calls_before = len(rec["calls"])
+    cli.execute_command(
+        cli.build_parser().parse_args(
+            ["execute", str(out_dir), "--no_subprocess", "--steps", "filtering"]
+        )
+    )
+    assert [name for name, _ in rec["calls"][calls_before:]] == ["filtering"]
+
+
+def test_filter_outdir_interpolation_orphan_metrics_and_mixed_if_layout(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "interp"
+    raw_dir, design_dir = _write_minimal_raw_and_analyzed(
+        out_dir,
+        raw_indices_by_stem={"target": [0, 1, 2, 3]},
+        analyzed_counts_by_stem={"target": (4, 2)},
+        skip_inverse_folding=False,
+    )
+    design_yaml = out_dir / "design.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "output": str(raw_dir),
+                "diffusion_samples": 1,
+                "data": {
+                    "cfg": {
+                        "yaml_path": [str(tmp_path / "target.yaml")],
+                        "multiplicity": 4,
+                        "diffusion_samples": 1,
+                    }
+                },
+            }
+        ),
+        design_yaml,
+    )
+    # design_dir uses ${outdir} interpolation -> must resolve against real outdir before tmp_dir override
+    filter_yaml = out_dir / "filtering.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {
+                "_target_": "boltzgen.task.filter.filter.Filter",
+                "design_dir": "${outdir}/intermediate_designs_inverse_folded",
+                "outdir": str(out_dir),
+                "use_affinity": True,
+                "from_inverse_folded": True,
+                "filter_designfolding": False,
+                "filter_cysteine": False,
+            }
+        ),
+        filter_yaml,
+    )
+    plan = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_dir,
+        adaptive_meta={
+            "pilot_designs": 4,
+            "target_passing_designs": 4,
+            "min_designs": 4,
+            "max_designs": 20,
+            "confidence": 0.5,
+        },
+        design_config_path=design_yaml,
+        filter_config_path=filter_yaml,
+    )
+    assert plan.selected_num_designs == 8
+
+    # Deleting one structure file while keeping its CSV row triggers orphan-metrics check
+    (design_dir / "target_3.cif").unlink()
+    with pytest.raises(RuntimeError, match="structure files are missing on disk"):
+        ab.evaluate_pilot_and_plan_budget(
+            output_dir=out_dir,
+            adaptive_meta={
+                "pilot_designs": 4,
+                "target_passing_designs": 4,
+                "min_designs": 4,
+                "max_designs": 20,
+                "confidence": 0.5,
+            },
+            design_config_path=design_yaml,
+            filter_config_path=filter_yaml,
+        )
+
+    # Mixed inverse-fold multiplicity layout (unsuffixed target_0 alongside seq_mult=2) is rejected
+    if_yaml = out_dir / "inverse_folding.yaml"
+    omegaconf.OmegaConf.save(
+        omegaconf.OmegaConf.create(
+            {"output": str(design_dir), "data": {"cfg": {"multiplicity": 2}}}
+        ),
+        if_yaml,
+    )
+    with pytest.raises(ValueError, match="Incompatible existing inverse-folded outputs"):
+        ab.evaluate_pilot_and_plan_budget(
+            output_dir=out_dir,
+            adaptive_meta={
+                "pilot_designs": 4,
+                "target_passing_designs": 4,
+                "min_designs": 4,
+                "max_designs": 20,
+                "confidence": 0.5,
+            },
+            design_config_path=design_yaml,
+            filter_config_path=filter_yaml,
+            inverse_folding_config_path=if_yaml,
+        )
+
+
+def test_backward_compat_parser_num_designs_default_and_filtering_only_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+
+    # Default parser preserves num_designs == 10000 for external callers
+    parsed_default = cli.build_parser().parse_args(
+        ["run", str(tmp_path / "t.yaml"), "--output", str(tmp_path / "out")]
+    )
+    assert parsed_default.num_designs == 10000
+
+    # Explicit --num_designs 10000 with --adaptive_budget is still rejected
+    parsed_conflict = _parse_configure_args(
+        tmp_path, "--adaptive_budget", "--num_designs", "10000"
+    )
+    with pytest.raises(ValueError, match="cannot be combined with --num_designs"):
+        cli.BinderDesignPipeline(parsed_conflict, tmp_path)
+
+    # Non-adaptive --steps filtering --num_designs 0 remains accepted
+    parsed_filter_zero = _parse_configure_args(
+        tmp_path, "--steps", "filtering", "--num_designs", "0"
+    )
+    pipeline = cli.BinderDesignPipeline(parsed_filter_zero, tmp_path)
+    pipeline.filter_steps(["filtering"])
+    assert [s.name for s in pipeline.steps] == ["filtering"]
+
+
+def test_pilot_one_to_stage2_multi_seq_layout_and_real_generated_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from boltzgen.task.predict.data_from_generated import (
+        DataConfig,
+        FromGeneratedDataModule,
+    )
+
+    # Pilot=1 writes raw target.cif; IF (seq_mult=2) writes target_0.cif, target_1.cif.
+    # Stage 2 expands to 4 -> writes raw target_1..target_3.cif; IF writes target_1_0..target_3_1.
+    raw_dir = tmp_path / "intermediate_designs"
+    if_dir = tmp_path / "intermediate_designs_inverse_folded"
+    raw_dir.mkdir()
+    if_dir.mkdir()
+    for name in ("target", "target_1", "target_2", "target_3"):
+        (raw_dir / f"{name}.cif").write_text(f"raw {name}")
+        np.savez(raw_dir / f"{name}.npz", design_mask=np.ones(4))
+    for name in (
+        "target_0",
+        "target_1",
+        "target_1_0",
+        "target_1_1",
+        "target_2_0",
+        "target_2_1",
+        "target_3_0",
+        "target_3_1",
+    ):
+        (if_dir / f"{name}.cif").write_text(f"if {name}")
+        np.savez(if_dir / f"{name}.npz", design_mask=np.ones(4))
+
+    # Must NOT falsely reject target_1 (seq 1 of pilot backbone 'target')
+    ab.validate_existing_inverse_fold_layout(
+        raw_design_dir=raw_dir,
+        if_design_dir=if_dir,
+        yaml_paths=[str(tmp_path / "target.yaml")],
+        sequences_per_backbone=2,
+    )
+
+    # Real FromGeneratedDataModule skips completed Stage-1 IF outputs and schedules only new ones
+    (if_dir / "target_3_0.cif").unlink()
+    (if_dir / "target_3_0.npz").unlink()
+    monkeypatch.setattr(
+        "boltzgen.task.predict.data_from_generated.load_canonicals", lambda moldir: {}
+    )
+    dm = FromGeneratedDataModule(
+        cfg=DataConfig(
+            tokenizer=None,
+            featurizer=None,
+            moldir=str(tmp_path),
+            num_targets=100,
+            samples_per_target=100,
+            batch_size=1,
+            num_workers=0,
+            pin_memory=False,
+            multiplicity=2,
+            inverse_fold=True,
+        ),
+        design_dir=str(raw_dir),
+        output_dir=str(if_dir),
+        skip_existing=True,
+        skip_existing_kind="inverse_fold",
+    )
+    remaining_stems = sorted(p.stem for p in dm.predict_set.generated_paths)
+    assert remaining_stems == ["target_3"]
