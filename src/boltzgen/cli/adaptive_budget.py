@@ -392,6 +392,19 @@ def resolve_adaptive_budget_settings(
                     f"--adaptive_budget cannot be combined with "
                     f"'--config {step_name} data.skip_existing=false'"
                 )
+            if _dotlist_select(step_overrides, "data.skip_existing_kind") is not _MISSING:
+                raise ValueError(
+                    f"--adaptive_budget cannot be combined with "
+                    f"'--config {step_name} data.skip_existing_kind=...'"
+                )
+        analysis_overrides = _parse_dotlist_overrides(
+            user_config_args_by_step.get("analysis", ())
+        )
+        if _dotlist_select(analysis_overrides, "data.skip_existing_kind") is not _MISSING:
+            raise ValueError(
+                "--adaptive_budget cannot be combined with "
+                "'--config analysis data.skip_existing_kind=...'"
+            )
         if_overrides = _parse_dotlist_overrides(
             user_config_args_by_step.get("inverse_folding", ())
         )
@@ -826,6 +839,20 @@ def validate_adaptive_analysis_config(
         )
 
 
+def validate_skip_existing_kind(step_name: str, cfg: omegaconf.DictConfig) -> None:
+    """Verify a step config has not altered its expected skip_existing_kind."""
+    expected_kind = _EXPECTED_SKIP_EXISTING_KIND.get(step_name)
+    if expected_kind is not None:
+        actual_kind = omegaconf.OmegaConf.select(
+            cfg, "data.skip_existing_kind", default=None
+        )
+        if actual_kind is not None and str(actual_kind) != expected_kind:
+            raise ValueError(
+                f"Adaptive config for '{step_name}' must keep "
+                f"data.skip_existing_kind='{expected_kind}' (got {actual_kind!r})"
+            )
+
+
 def validate_managed_stage2_reuse(
     step_name: str, cfg: omegaconf.DictConfig
 ) -> None:
@@ -865,16 +892,7 @@ def validate_managed_stage2_reuse(
                 "'boltzgen configure ... --reuse' to rebuild configs"
             )
 
-    expected_kind = _EXPECTED_SKIP_EXISTING_KIND.get(step_name)
-    if expected_kind is not None:
-        actual_kind = omegaconf.OmegaConf.select(
-            cfg, "data.skip_existing_kind", default=None
-        )
-        if actual_kind is not None and str(actual_kind) != expected_kind:
-            raise ValueError(
-                f"Resolved adaptive config for '{step_name}' must keep "
-                f"data.skip_existing_kind='{expected_kind}' (got {actual_kind!r})"
-            )
+    validate_skip_existing_kind(step_name, cfg)
 
 
 def _normalized_filter_fingerprint_state(
@@ -1288,11 +1306,23 @@ def validate_reuse_artifact_compatibility(
                 stem for stem in prev_by_stem if stem not in new_by_stem
             ]
             if dropped_stems:
+                # Check saved stems directly (never resolved symlink target basenames)
+                # across both raw and inverse-folded artifact directories.
+                dropped_placeholder_paths = [f"{s}.yaml" for s in dropped_stems]
                 raw_dir = output_dir / "intermediate_designs"
-                dropped_inv, _ = _inventory_raw_backbones(
-                    [prev_by_stem[s]["path"] for s in dropped_stems], raw_dir
+                dropped_raw_inv, _ = _inventory_raw_backbones(
+                    dropped_placeholder_paths, raw_dir
                 )
-                still_on_disk = [s for s in dropped_stems if dropped_inv.get(s)]
+                if_dir = output_dir / "intermediate_designs_inverse_folded"
+                if_ids = _inventory_design_dir_ids(if_dir)
+                still_on_disk = [
+                    s
+                    for s in dropped_stems
+                    if dropped_raw_inv.get(s)
+                    or any(
+                        infer_design_stem(did, dropped_stems) == s for did in if_ids
+                    )
+                ]
                 if still_on_disk:
                     changed.append(
                         f"dropped design_spec(s) still on disk: {', '.join(still_on_disk)}"
@@ -1370,17 +1400,26 @@ def _largest_feasible_batches(
     return lo
 
 
-def validate_pilot_sparse_cap(
-    design_config: omegaconf.DictConfig, settings: AdaptiveBudgetSettings
+def validate_design_sparse_cap(
+    design_config: omegaconf.DictConfig,
+    settings: AdaptiveBudgetSettings,
+    *,
+    target_batches: int | None = None,
 ) -> None:
-    """Reject Stage-1 dispatch when existing sparse outputs + pilot would exceed max_designs."""
+    """Reject design dispatch when existing sparse outputs + scheduled batches exceed max_designs."""
     yaml_paths = _extract_yaml_paths(design_config)
     design_stems = [Path(p).stem for p in yaml_paths]
-    diffusion_batch_size = int(omegaconf.OmegaConf.select(design_config, "diffusion_samples"))
-    pilot_batches = int(omegaconf.OmegaConf.select(design_config, "data.cfg.multiplicity"))
+    diffusion_batch_size = int(
+        omegaconf.OmegaConf.select(design_config, "diffusion_samples")
+    )
+    batches = (
+        int(target_batches)
+        if target_batches is not None
+        else int(omegaconf.OmegaConf.select(design_config, "data.cfg.multiplicity"))
+    )
     raw_design_dir = Path(str(omegaconf.OmegaConf.select(design_config, "output")))
     raw_inventory, _ = _inventory_raw_backbones(yaml_paths, raw_design_dir)
-    prefix = pilot_batches * diffusion_batch_size
+    prefix = batches * diffusion_batch_size
     for stem in design_stems:
         sorted_idxs = sorted(raw_inventory[stem])
         if not sorted_idxs:
@@ -1389,10 +1428,13 @@ def validate_pilot_sparse_cap(
         if final_count > max(settings.max_designs, len(sorted_idxs)):
             raise ValueError(
                 f"Existing sparse outputs for '{stem}' ({len(sorted_idxs)} designs on disk) "
-                f"plus pilot ({prefix} slots) would produce {final_count} total designs, "
+                f"plus scheduled slots ({prefix}) would produce {final_count} total designs, "
                 f"exceeding --max_designs ({settings.max_designs}); clean incomplete "
                 "outputs or use a fresh --output directory"
             )
+
+
+validate_pilot_sparse_cap = validate_design_sparse_cap
 
 
 def _inventory_raw_backbones(
@@ -1552,7 +1594,7 @@ def _atomic_save_yaml(data: Mapping[str, Any], path: Path) -> None:
 def apply_managed_stage2_reuse(
     step_name: str, cfg: omegaconf.DictConfig, *, target_batches: int
 ) -> omegaconf.DictConfig:
-    """Apply managed Stage-2/resolved reuse settings consistently to one step config."""
+    """Apply and verify managed Stage-2/resolved reuse settings on one step config."""
     if step_name == "design":
         cfg.data.cfg.multiplicity = int(target_batches)
         cfg.data.cfg.skip_existing = True
@@ -1562,6 +1604,7 @@ def apply_managed_stage2_reuse(
         cfg.reuse = True
     elif step_name == "analysis":
         cfg.data.skip_existing = not bool(cfg.get("esmfold2_metrics", False))
+    validate_managed_stage2_reuse(step_name, cfg)
     return cfg
 
 
@@ -1785,16 +1828,13 @@ def evaluate_pilot_and_plan_budget(
 
         # Do not schedule extra Stage-2 batches beyond pilot_batches when already capped.
         needs_expansion = target_batches > max(pilot_batches, existing_batches)
-        if needs_expansion:
-            gov_total = _union_count(
-                sorted_inventory[governing_target],
-                target_batches * diffusion_batch_size,
-            )
-            effective_total_designs = max(
-                target_batches * diffusion_batch_size, gov_total
-            )
-        else:
-            effective_total_designs = target_batches * diffusion_batch_size
+        gov_total = _union_count(
+            sorted_inventory[governing_target],
+            target_batches * diffusion_batch_size,
+        )
+        effective_total_designs = max(
+            target_batches * diffusion_batch_size, gov_total
+        )
         selected_num_designs = min(
             governing.selected_num_designs, effective_total_designs
         )

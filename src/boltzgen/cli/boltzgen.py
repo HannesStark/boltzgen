@@ -82,10 +82,11 @@ from boltzgen.cli.adaptive_budget import (
     validate_adaptive_analysis_config,
     validate_adaptive_design_config,
     validate_adaptive_inverse_folding_config,
+    validate_design_sparse_cap,
     validate_existing_inverse_fold_layout,
     validate_managed_stage2_reuse,
-    validate_pilot_sparse_cap,
     validate_reuse_artifact_compatibility,
+    validate_skip_existing_kind,
     validate_step_matches_resolved_inputs,
 )
 from boltzgen.data import const
@@ -1562,6 +1563,9 @@ def execute_command(args: argparse.Namespace) -> None:
                     "analysis",
                 )
             }
+            for s_name, s_cfg in live_step_cfgs.items():
+                if s_cfg is not None:
+                    validate_skip_existing_kind(s_name, s_cfg)
             live_fp_inputs = build_adaptive_fingerprint_inputs(
                 adaptive_settings, filter_cfg, live_step_cfgs
             )
@@ -1609,6 +1613,12 @@ def execute_command(args: argparse.Namespace) -> None:
                     item for item in stage2_all_steps if item[0] in resolved_names
                 ]
                 if needs_expansion:
+                    stage2_design_path = dict(stage2_steps).get("design")
+                    if stage2_design_path is not None:
+                        validate_design_sparse_cap(
+                            omegaconf.OmegaConf.load(stage2_design_path),
+                            adaptive_settings,
+                        )
                     _execute_steps(
                         stage2_steps,
                         subprocess_mode=subprocess_mode,
@@ -1622,7 +1632,7 @@ def execute_command(args: argparse.Namespace) -> None:
                     )
                 return
 
-            validate_pilot_sparse_cap(design_cfg, adaptive_settings)
+            validate_design_sparse_cap(design_cfg, adaptive_settings)
 
             print("\n=== Adaptive sampling budget: Stage 1 (pilot) ===")
             _execute_steps(
@@ -1695,6 +1705,7 @@ def execute_command(args: argparse.Namespace) -> None:
                 is_resolved=True,
                 resolved_target_batches=resolved_target_batches,
             )
+            validate_design_sparse_cap(design_cfg, adaptive_settings)
             validate_adaptive_inverse_folding_config(_load_step_cfg("inverse_folding"))
             analysis_cfg = _load_step_cfg("analysis")
             validate_adaptive_analysis_config(analysis_cfg)

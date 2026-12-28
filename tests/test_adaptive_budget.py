@@ -2894,3 +2894,125 @@ def test_pass3_reuse_rejects_dropping_target_whose_outputs_remain_on_disk(
     # Dropping target_b during --reuse while target_b's outputs remain on disk is rejected
     with pytest.raises(ValueError, match="dropped design_spec"):
         _run_cfg([spec_a], "--reuse")
+
+
+def test_pass4_resolved_sparse_cap_dropped_symlink_if_and_stage2_skip_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    ckpt = tmp_path / "dummy.ckpt"
+    ckpt.touch()
+
+    # 1. --config design_folding data.skip_existing_kind=folded is rejected at configure time
+    with pytest.raises(ValueError, match="skip_existing_kind"):
+        cli.BinderDesignPipeline(
+            _parse_configure_args(
+                tmp_path,
+                "--adaptive_budget",
+                "--config",
+                "design_folding",
+                "data.skip_existing_kind=folded",
+            ),
+            tmp_path,
+        )
+
+    # 2. Editing config/design_folding.yaml skip_existing_kind before initial Stage-2 fails during staging
+    _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path,
+            "--moldir",
+            str(moldir),
+            "--adaptive_budget",
+            "--pilot_designs",
+            "4",
+            "--target_passing_designs",
+            "4",
+            "--max_designs",
+            "10",
+            "--adaptive_confidence",
+            "0.5",
+        )
+    )
+    out_dir = tmp_path / "out"
+    df_yaml = out_dir / "config" / "design_folding.yaml"
+    df_cfg = omegaconf.OmegaConf.load(df_yaml)
+    df_cfg.data.skip_existing_kind = "folded"
+    omegaconf.OmegaConf.save(df_cfg, df_yaml)
+    with pytest.raises(ValueError, match=r"must keep data\.skip_existing_kind='design_folded'"):
+        cli.execute_command(
+            cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+        )
+
+    # 3. Resolved execute rejects sparse overflow when on-disk inventory changed to {0, 1, 3, 4} under max=4
+    out_r = tmp_path / "out_resolved_sparse"
+    raw_r, _ = _write_minimal_raw_and_analyzed(
+        out_r,
+        raw_indices_by_stem={"target": [0, 1, 3, 4]},
+        analyzed_counts_by_stem={"target": (4, 2)},
+    )
+    d_cfg = omegaconf.OmegaConf.create(
+        {
+            "output": str(raw_r),
+            "diffusion_samples": 1,
+            "data": {"cfg": {"yaml_path": [str(tmp_path / "target.yaml")], "multiplicity": 3}},
+        }
+    )
+    with pytest.raises(ValueError, match=r"would produce 5 total designs, exceeding --max_designs \(4\)"):
+        ab.validate_design_sparse_cap(
+            d_cfg,
+            ab.AdaptiveBudgetSettings(
+                pilot_designs=2, target_passing_designs=1, min_designs=3, max_designs=4
+            ),
+        )
+
+    # 4. Dropped target check catches symlinked YAML and downstream-only inverse-fold files
+    real_b = tmp_path / "real_b_source.yaml"
+    real_b.write_text("b: 1\n")
+    link_b = tmp_path / "target_b.yaml"
+    link_b.symlink_to(real_b)
+    spec_a = tmp_path / "target_a.yaml"
+    spec_a.write_text("a: 1\n")
+
+    out_drop = tmp_path / "out_drop"
+    (out_drop / "intermediate_designs").mkdir(parents=True)
+    (out_drop / "intermediate_designs_inverse_folded").mkdir(parents=True)
+    (out_drop / "intermediate_designs" / "target_a_0.cif").write_text("a")
+    (out_drop / "intermediate_designs" / "target_a_0.npz").write_text("a")
+    # Remove target_b raw files but leave inverse-folded target_b_0.cif behind
+    (out_drop / "intermediate_designs_inverse_folded" / "target_b_0.cif").write_text("b")
+
+    prev_inputs = {
+        "design": {
+            "data": {
+                "cfg": {
+                    "yaml_path": ab.normalize_yaml_inputs([spec_a, link_b]),
+                }
+            }
+        }
+    }
+    new_inputs = {
+        "design": {
+            "data": {
+                "cfg": {
+                    "yaml_path": ab.normalize_yaml_inputs([spec_a]),
+                }
+            }
+        }
+    }
+    with pytest.raises(ValueError, match="dropped design_spec"):
+        ab.validate_reuse_artifact_compatibility(
+            out_drop,
+            new_inputs,
+            analysis_skips_existing=False,
+            previous_fp_inputs=prev_inputs,
+        )
