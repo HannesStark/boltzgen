@@ -84,7 +84,9 @@ from boltzgen.cli.adaptive_budget import (
     validate_adaptive_inverse_folding_config,
     validate_existing_inverse_fold_layout,
     validate_managed_stage2_reuse,
+    validate_pilot_sparse_cap,
     validate_reuse_artifact_compatibility,
+    validate_step_matches_resolved_inputs,
 )
 from boltzgen.data import const
 from boltzgen.data.mol import load_canonicals
@@ -921,14 +923,13 @@ def configure_command(args: argparse.Namespace) -> None:
                     enabled_step_configs["inverse_folding"]
                 )
             validate_adaptive_analysis_config(enabled_step_configs.get("analysis"))
-            max_batches = adaptive_settings.max_designs // effective_diffusion_batch_size
             adaptive_resolved_receipt = match_partial_reuse_receipt(
                 output_dir=output_dir,
                 settings=adaptive_settings,
                 design_specs=args.design_spec,
                 filter_config=filter_cfg,
                 enabled_step_configs=enabled_step_configs,
-                max_batches=max_batches,
+                requested_diffusion_batch_size=args.diffusion_batch_size,
             )
             if adaptive_resolved_receipt is None:
                 raise ValueError(
@@ -951,6 +952,13 @@ def configure_command(args: argparse.Namespace) -> None:
                     "sequences_per_backbone", effective_sequences_per_backbone
                 )
             )
+            if not args.skip_inverse_folding:
+                validate_existing_inverse_fold_layout(
+                    raw_design_dir=output_dir / "intermediate_designs",
+                    if_design_dir=output_dir / "intermediate_designs_inverse_folded",
+                    yaml_paths=[str(s) for s in args.design_spec],
+                    sequences_per_backbone=effective_sequences_per_backbone,
+                )
         else:
             step_configs = {step.name: step.get_config() for step in pipeline.steps}
             design_cfg = step_configs["design"]
@@ -1554,11 +1562,26 @@ def execute_command(args: argparse.Namespace) -> None:
                     "analysis",
                 )
             }
-            live_fingerprint = hash_fingerprint_inputs(
-                build_adaptive_fingerprint_inputs(
-                    adaptive_settings, filter_cfg, live_step_cfgs
-                )
+            live_fp_inputs = build_adaptive_fingerprint_inputs(
+                adaptive_settings, filter_cfg, live_step_cfgs
             )
+            live_fingerprint = hash_fingerprint_inputs(live_fp_inputs)
+
+            configured_fp_inputs = adaptive_meta.get("config_fingerprint_inputs")
+            if isinstance(configured_fp_inputs, dict):
+                analysis_skips = bool(
+                    omegaconf.OmegaConf.select(
+                        analysis_cfg, "data.skip_existing", default=False
+                    )
+                    if analysis_cfg is not None
+                    else False
+                )
+                validate_reuse_artifact_compatibility(
+                    config_dir,
+                    live_fp_inputs,
+                    analysis_skips_existing=analysis_skips,
+                    previous_fp_inputs=configured_fp_inputs,
+                )
 
             pilot_steps = [
                 (name, path) for name, path in resolved_steps if name != "filtering"
@@ -1598,6 +1621,8 @@ def execute_command(args: argparse.Namespace) -> None:
                         stage_label="Adaptive filter",
                     )
                 return
+
+            validate_pilot_sparse_cap(design_cfg, adaptive_settings)
 
             print("\n=== Adaptive sampling budget: Stage 1 (pilot) ===")
             _execute_steps(
@@ -1643,13 +1668,16 @@ def execute_command(args: argparse.Namespace) -> None:
                 )
             return
 
-        # Resolved adaptive manifest: enforce managed reuse flags on every executed
-        # non-filtering step, and verify full live fingerprint when dispatching design.
+        # Resolved adaptive manifest: enforce managed reuse flags and canonical step
+        # configs on every executed non-filtering step, and verify full live fingerprint
+        # when dispatching design.
+        saved_fp_inputs = adaptive_meta.get("config_fingerprint_inputs")
+        saved_fp_map = saved_fp_inputs if isinstance(saved_fp_inputs, dict) else None
         for step_name, cfg_path in resolved_steps:
             if step_name != "filtering":
-                validate_managed_stage2_reuse(
-                    step_name, omegaconf.OmegaConf.load(cfg_path)
-                )
+                step_cfg = omegaconf.OmegaConf.load(cfg_path)
+                validate_managed_stage2_reuse(step_name, step_cfg)
+                validate_step_matches_resolved_inputs(step_name, step_cfg, saved_fp_map)
 
         if "design" in resolved_names:
             adaptive_settings = adaptive_settings_from_meta(adaptive_meta)

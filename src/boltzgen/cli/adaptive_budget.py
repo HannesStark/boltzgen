@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -113,6 +114,14 @@ _DATA_CFG_EXCLUDED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
 _WRITER_EXCLUDED_FINGERPRINT_KEYS: frozenset[str] = frozenset(
     {"output_dir", "design_dir"}
 )
+
+_EXPECTED_SKIP_EXISTING_KIND: dict[str, str] = {
+    "inverse_folding": "inverse_fold",
+    "folding": "folded",
+    "design_folding": "design_folded",
+    "affinity": "affinity",
+    "analysis": "analyzed",
+}
 
 _ONE_TRAILING_INDEX_RE = re.compile(r"_\d+$")
 
@@ -856,6 +865,17 @@ def validate_managed_stage2_reuse(
                 "'boltzgen configure ... --reuse' to rebuild configs"
             )
 
+    expected_kind = _EXPECTED_SKIP_EXISTING_KIND.get(step_name)
+    if expected_kind is not None:
+        actual_kind = omegaconf.OmegaConf.select(
+            cfg, "data.skip_existing_kind", default=None
+        )
+        if actual_kind is not None and str(actual_kind) != expected_kind:
+            raise ValueError(
+                f"Resolved adaptive config for '{step_name}' must keep "
+                f"data.skip_existing_kind='{expected_kind}' (got {actual_kind!r})"
+            )
+
 
 def _normalized_filter_fingerprint_state(
     filter_config: omegaconf.DictConfig,
@@ -1116,10 +1136,10 @@ def match_partial_reuse_receipt(
     design_specs: Sequence[str | Path],
     filter_config: omegaconf.DictConfig,
     enabled_step_configs: Mapping[str, omegaconf.DictConfig],
-    max_batches: int,
+    requested_diffusion_batch_size: int | None = None,
 ) -> dict[str, Any] | None:
     """Match a non-design partial --steps reuse request against adaptive_budget.json."""
-    receipt = load_resolved_budget_receipt(output_dir, max_batches=max_batches)
+    receipt = load_resolved_budget_receipt(output_dir)
     if receipt is None:
         return None
     saved_inputs = receipt.get("config_fingerprint_inputs")
@@ -1135,6 +1155,23 @@ def match_partial_reuse_receipt(
         ((saved_design or {}).get("data") or {}).get("cfg") or {}
     ).get("yaml_path")
     if saved_yaml_inputs != normalize_yaml_inputs(design_specs):
+        return None
+
+    saved_bs = (
+        saved_design.get("diffusion_samples")
+        if isinstance(saved_design, dict)
+        else None
+    )
+    if saved_bs is None:
+        saved_bs = (receipt.get("parameters") or {}).get("diffusion_batch_size")
+    if isinstance(saved_bs, bool) or not isinstance(saved_bs, int) or saved_bs < 1:
+        return None
+    if (
+        requested_diffusion_batch_size is not None
+        and requested_diffusion_batch_size != saved_bs
+    ):
+        return None
+    if receipt["decision"]["target_batches"] > settings.max_designs // saved_bs:
         return None
 
     for step_name, cfg in enabled_step_configs.items():
@@ -1208,11 +1245,16 @@ def validate_reuse_artifact_compatibility(
     new_fp_inputs: Mapping[str, Any],
     *,
     analysis_skips_existing: bool,
+    previous_fp_inputs: Mapping[str, Any] | None = None,
 ) -> None:
     """Reject --reuse when filename-matched generation inputs changed against existing artifacts."""
     if _has_existing_design_outputs(output_dir) is None:
         return
-    prev_inputs = _load_previous_fingerprint_inputs(output_dir)
+    prev_inputs = (
+        dict(previous_fp_inputs)
+        if previous_fp_inputs is not None
+        else _load_previous_fingerprint_inputs(output_dir)
+    )
     if prev_inputs is None:
         return
 
@@ -1233,13 +1275,28 @@ def validate_reuse_artifact_compatibility(
             changed.append("design")
         elif isinstance(prev_yamls, list) and isinstance(new_yamls, list):
             # Allow adding a new target YAML to a multi-target reuse directory,
-            # but reject changing the path or content hash of any already-present stem.
+            # but reject changing any already-present stem or dropping a stem whose
+            # raw outputs still remain on disk.
             prev_by_stem = {item["stem"]: item for item in prev_yamls}
+            new_by_stem = {item["stem"]: item for item in new_yamls}
             for item in new_yamls:
                 prior = prev_by_stem.get(item["stem"])
                 if prior is not None and prior != item:
                     changed.append(f"design_spec '{item['stem']}'")
                     break
+            dropped_stems = [
+                stem for stem in prev_by_stem if stem not in new_by_stem
+            ]
+            if dropped_stems:
+                raw_dir = output_dir / "intermediate_designs"
+                dropped_inv, _ = _inventory_raw_backbones(
+                    [prev_by_stem[s]["path"] for s in dropped_stems], raw_dir
+                )
+                still_on_disk = [s for s in dropped_stems if dropped_inv.get(s)]
+                if still_on_disk:
+                    changed.append(
+                        f"dropped design_spec(s) still on disk: {', '.join(still_on_disk)}"
+                    )
     elif prev_design != new_design:
         changed.append("design")
 
@@ -1259,6 +1316,83 @@ def validate_reuse_artifact_compatibility(
             "reused outputs by filename and would certify or mix stale artifacts with "
             "the new configuration. Use a fresh --output directory."
         )
+
+
+def validate_step_matches_resolved_inputs(
+    step_name: str,
+    cfg: omegaconf.DictConfig,
+    saved_fp_inputs: Mapping[str, Any] | None,
+) -> None:
+    """Verify an executed non-filtering step still matches its resolved canonical config."""
+    if saved_fp_inputs is None or step_name not in _FINGERPRINT_STEP_NAMES:
+        return
+    if _canonicalize_step_config(step_name, cfg) != saved_fp_inputs.get(step_name):
+        raise ValueError(
+            f"Saved configuration for '{step_name}' no longer matches the resolved "
+            "adaptive_budget fingerprint in steps.yaml; re-run "
+            "'boltzgen configure ... --reuse' to update configs."
+        )
+
+
+def _union_count(sorted_indices: Sequence[int], num_prefix: int) -> int:
+    """Return |sorted_indices U {0, ..., num_prefix - 1}| in O(log N) time."""
+    above = len(sorted_indices) - bisect.bisect_left(sorted_indices, num_prefix)
+    return num_prefix + above
+
+
+def _largest_feasible_batches(
+    sorted_inventory: Mapping[str, Sequence[int]],
+    design_stems: Sequence[str],
+    *,
+    upper_batches: int,
+    diffusion_batch_size: int,
+    max_designs: int,
+) -> int:
+    """Return the largest k in [0, upper_batches] where no target crosses max_designs."""
+
+    def _feasible(k: int) -> bool:
+        prefix = k * diffusion_batch_size
+        return all(
+            _union_count(sorted_inventory[s], prefix)
+            <= max(max_designs, len(sorted_inventory[s]))
+            for s in design_stems
+        )
+
+    if _feasible(upper_batches):
+        return upper_batches
+    lo, hi = 0, upper_batches
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _feasible(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def validate_pilot_sparse_cap(
+    design_config: omegaconf.DictConfig, settings: AdaptiveBudgetSettings
+) -> None:
+    """Reject Stage-1 dispatch when existing sparse outputs + pilot would exceed max_designs."""
+    yaml_paths = _extract_yaml_paths(design_config)
+    design_stems = [Path(p).stem for p in yaml_paths]
+    diffusion_batch_size = int(omegaconf.OmegaConf.select(design_config, "diffusion_samples"))
+    pilot_batches = int(omegaconf.OmegaConf.select(design_config, "data.cfg.multiplicity"))
+    raw_design_dir = Path(str(omegaconf.OmegaConf.select(design_config, "output")))
+    raw_inventory, _ = _inventory_raw_backbones(yaml_paths, raw_design_dir)
+    prefix = pilot_batches * diffusion_batch_size
+    for stem in design_stems:
+        sorted_idxs = sorted(raw_inventory[stem])
+        if not sorted_idxs:
+            continue
+        final_count = _union_count(sorted_idxs, prefix)
+        if final_count > max(settings.max_designs, len(sorted_idxs)):
+            raise ValueError(
+                f"Existing sparse outputs for '{stem}' ({len(sorted_idxs)} designs on disk) "
+                f"plus pilot ({prefix} slots) would produce {final_count} total designs, "
+                f"exceeding --max_designs ({settings.max_designs}); clean incomplete "
+                "outputs or use a fresh --output directory"
+            )
 
 
 def _inventory_raw_backbones(
@@ -1354,8 +1488,9 @@ def validate_existing_inverse_fold_layout(
             f"{raw_stem}{inverse_fold_file_suffix}" for raw_stem in raw_file_stems
         }
     else:
+        num_digits = len(str(sequences_per_backbone - 1))
         expected_if_ids = {
-            f"{raw_stem}_{seq_idx}{inverse_fold_file_suffix}"
+            f"{raw_stem}_{seq_idx:0{num_digits}d}{inverse_fold_file_suffix}"
             for raw_stem in raw_file_stems
             for seq_idx in range(sequences_per_backbone)
         }
@@ -1598,32 +1733,62 @@ def evaluate_pilot_and_plan_budget(
         design_stems, raw_inventory, scan_upper_batches, diffusion_batch_size
     )
 
+    sorted_inventory = {stem: sorted(raw_inventory[stem]) for stem in design_stems}
     capped_at_max = any(est.capped_at_max for est in per_target.values())
     if already_satisfied:
-        # Honor min_designs while never expanding to a larger unrelated target's count.
-        target_batches = min(max_batches, max(min_batches, existing_batches))
-        effective_total_designs = target_batches * diffusion_batch_size
+        # Honor min_designs while ensuring replay never fills sparse holes past max_designs.
+        desired_batches = min(max_batches, max(min_batches, existing_batches))
+        target_batches = _largest_feasible_batches(
+            sorted_inventory,
+            design_stems,
+            upper_batches=desired_batches,
+            diffusion_batch_size=diffusion_batch_size,
+            max_designs=settings.max_designs,
+        )
+        if target_batches < 1 or any(
+            _union_count(sorted_inventory[s], target_batches * diffusion_batch_size)
+            < settings.min_designs
+            for s in design_stems
+        ):
+            raise ValueError(
+                "Cannot schedule a shared adaptive batch count for existing sparse "
+                "outputs without exceeding --max_designs or falling below --min_designs; "
+                "clean incomplete outputs or run targets in separate --output directories"
+            )
+        min_total = min(
+            _union_count(sorted_inventory[s], target_batches * diffusion_batch_size)
+            for s in design_stems
+        )
+        effective_total_designs = max(target_batches * diffusion_batch_size, min_total)
         selected_num_designs = min(settings.max_designs, effective_total_designs)
         needs_expansion = False
     else:
-        target_batches = governing.target_batches
-        # Under sparse reuse with existing indices above target_batches * batch_size,
-        # clamp scheduled batches so no target crosses max_designs total designs on disk.
-        while target_batches > existing_batches and any(
-            len(raw_inventory[s] | set(range(target_batches * diffusion_batch_size)))
-            > max(settings.max_designs, len(raw_inventory[s]))
+        target_batches = _largest_feasible_batches(
+            sorted_inventory,
+            design_stems,
+            upper_batches=governing.target_batches,
+            diffusion_batch_size=diffusion_batch_size,
+            max_designs=settings.max_designs,
+        )
+        if target_batches < 1 or any(
+            _union_count(sorted_inventory[s], target_batches * diffusion_batch_size)
+            < settings.min_designs
             for s in design_stems
         ):
-            target_batches -= 1
+            raise ValueError(
+                "Cannot schedule a shared adaptive batch count for existing sparse "
+                "outputs without exceeding --max_designs or falling below --min_designs; "
+                "clean incomplete outputs or run targets in separate --output directories"
+            )
         if target_batches < governing.target_batches:
             capped_at_max = True
 
         # Do not schedule extra Stage-2 batches beyond pilot_batches when already capped.
         needs_expansion = target_batches > max(pilot_batches, existing_batches)
         if needs_expansion:
-            gov_total = len(
-                raw_inventory[governing_target]
-                | set(range(target_batches * diffusion_batch_size))
+            gov_total = _union_count(
+                sorted_inventory[governing_target],
+                target_batches * diffusion_batch_size,
             )
             effective_total_designs = max(
                 target_batches * diffusion_batch_size, gov_total

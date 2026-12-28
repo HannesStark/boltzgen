@@ -2500,3 +2500,397 @@ def test_filter_fingerprint_metrics_match_real_filter_across_all_protocols(
         real_filter = hydra.utils.instantiate(filter_cfg, outdir=str(out_dir))
         real_metrics = {str(k): float(v) for k, v in real_filter.metrics.items()}
         assert fp_state["metrics"] == real_metrics, f"Mismatch for protocol {protocol}"
+
+
+# ---------------------------------------------------------------------------
+# Pass-3 deep-review regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seq_mult", [10, 11, 101])
+def test_pass3_inverse_fold_layout_accepts_zero_padded_multiplicity(
+    tmp_path: Path, seq_mult: int
+) -> None:
+    raw_dir = tmp_path / "intermediate_designs"
+    if_dir = tmp_path / "intermediate_designs_inverse_folded"
+    raw_dir.mkdir()
+    if_dir.mkdir()
+    num_digits = len(str(seq_mult - 1))
+    for i in range(2):
+        (raw_dir / f"target_{i}.cif").write_text(f"raw {i}")
+        np.savez(raw_dir / f"target_{i}.npz", design_mask=np.ones(4))
+        for s in range(seq_mult):
+            name = f"target_{i}_{s:0{num_digits}d}"
+            (if_dir / f"{name}.cif").write_text(f"if {name}")
+            np.savez(if_dir / f"{name}.npz", design_mask=np.ones(4))
+
+    ab.validate_existing_inverse_fold_layout(
+        raw_design_dir=raw_dir,
+        if_design_dir=if_dir,
+        yaml_paths=[str(tmp_path / "target.yaml")],
+        sequences_per_backbone=seq_mult,
+    )
+
+    # Unpadded stale file must be rejected when num_digits >= 2
+    if num_digits >= 2:
+        (if_dir / "target_0_0.cif").write_text("stale unpadded")
+        with pytest.raises(ValueError, match="Incompatible or orphan inverse-folded outputs"):
+            ab.validate_existing_inverse_fold_layout(
+                raw_design_dir=raw_dir,
+                if_design_dir=if_dir,
+                yaml_paths=[str(tmp_path / "target.yaml")],
+                sequences_per_backbone=seq_mult,
+            )
+
+
+def test_pass3_sparse_replay_infeasible_schedules_and_pilot_sparse_cap(
+    tmp_path: Path,
+) -> None:
+    def _make_cfg(
+        out_dir: Path, raw_dir: Path, design_dir: Path, yamls: list[Path], bs: int, mult: int
+    ) -> tuple[Path, Path]:
+        d_yaml = out_dir / "design.yaml"
+        omegaconf.OmegaConf.save(
+            omegaconf.OmegaConf.create(
+                {
+                    "output": str(raw_dir),
+                    "diffusion_samples": bs,
+                    "data": {
+                        "cfg": {
+                            "yaml_path": [str(p) for p in yamls],
+                            "multiplicity": mult,
+                            "diffusion_samples": bs,
+                        }
+                    },
+                }
+            ),
+            d_yaml,
+        )
+        f_yaml = out_dir / "filtering.yaml"
+        omegaconf.OmegaConf.save(
+            omegaconf.OmegaConf.create(
+                {
+                    "_target_": "boltzgen.task.filter.filter.Filter",
+                    "design_dir": str(design_dir),
+                    "outdir": str(out_dir),
+                    "use_affinity": True,
+                    "from_inverse_folded": False,
+                    "filter_designfolding": False,
+                    "filter_cysteine": False,
+                }
+            ),
+            f_yaml,
+        )
+        return d_yaml, f_yaml
+
+    # 1. Satisfied sparse pool {0, 1, 3, 4} (pilot=2, min=3, max=4, bs=1) clamps replay multiplicity to 2
+    out_replay = tmp_path / "replay_full"
+    raw_r, des_r = _write_minimal_raw_and_analyzed(
+        out_replay,
+        raw_indices_by_stem={"target": [0, 1, 3, 4]},
+        analyzed_counts_by_stem={"target": (4, 2)},
+    )
+    d_r, f_r = _make_cfg(out_replay, raw_r, des_r, [tmp_path / "target.yaml"], bs=1, mult=2)
+    plan_r = ab.evaluate_pilot_and_plan_budget(
+        output_dir=out_replay,
+        adaptive_meta={
+            "pilot_designs": 2,
+            "target_passing_designs": 1,
+            "min_designs": 3,
+            "max_designs": 4,
+            "confidence": 0.5,
+        },
+        design_config_path=d_r,
+        filter_config_path=f_r,
+    )
+    assert plan_r.needs_expansion is False
+    assert plan_r.target_batches == 2
+    assert plan_r.effective_total_designs == 4
+    assert _completed_sample_prefix([str(tmp_path / "target.yaml")], raw_r, 2, 1) == 2
+
+    # 2. Infeasible sparse pool {1, 2, 3} with max=3, bs=1 raises instead of writing target_batches=0
+    out_zero = tmp_path / "zero_batches"
+    raw_z, des_z = _write_minimal_raw_and_analyzed(
+        out_zero,
+        raw_indices_by_stem={"target": [1, 2, 3]},
+        analyzed_counts_by_stem={"target": (3, 1)},
+    )
+    d_z, f_z = _make_cfg(out_zero, raw_z, des_z, [tmp_path / "target.yaml"], bs=1, mult=2)
+    with pytest.raises(ValueError, match="Cannot schedule a shared adaptive batch count"):
+        ab.evaluate_pilot_and_plan_budget(
+            output_dir=out_zero,
+            adaptive_meta={
+                "pilot_designs": 2,
+                "target_passing_designs": 3,
+                "min_designs": 2,
+                "max_designs": 3,
+                "confidence": 0.5,
+            },
+            design_config_path=d_z,
+            filter_config_path=f_z,
+        )
+
+    # 3. Multi-target sparse conflict (target_a={0,1,3,4}, target_b={0,1}, min=4, max=4) raises explicitly
+    out_mt = tmp_path / "add_second_full"
+    raw_m, des_m = _write_minimal_raw_and_analyzed(
+        out_mt,
+        raw_indices_by_stem={"target_a": [0, 1, 3, 4], "target_b": [0, 1]},
+        analyzed_counts_by_stem={"target_a": (4, 2), "target_b": (2, 1)},
+    )
+    d_m, f_m = _make_cfg(
+        out_mt,
+        raw_m,
+        des_m,
+        [tmp_path / "target_a.yaml", tmp_path / "target_b.yaml"],
+        bs=1,
+        mult=2,
+    )
+    with pytest.raises(ValueError, match="Cannot schedule a shared adaptive batch count"):
+        ab.evaluate_pilot_and_plan_budget(
+            output_dir=out_mt,
+            adaptive_meta={
+                "pilot_designs": 2,
+                "target_passing_designs": 4,
+                "min_designs": 4,
+                "max_designs": 4,
+                "confidence": 0.5,
+            },
+            design_config_path=d_m,
+            filter_config_path=f_m,
+        )
+
+    # 4. Pilot sparse cap check rejects {0, 2, 3, 4} with pilot=2, max=4 BEFORE Stage 1 runs
+    out_over = tmp_path / "over_pilot_full"
+    raw_o, _ = _write_minimal_raw_and_analyzed(
+        out_over,
+        raw_indices_by_stem={"target": [0, 2, 3, 4]},
+        analyzed_counts_by_stem={"target": (4, 1)},
+    )
+    d_o = omegaconf.OmegaConf.create(
+        {
+            "output": str(raw_o),
+            "diffusion_samples": 1,
+            "data": {"cfg": {"yaml_path": [str(tmp_path / "target.yaml")], "multiplicity": 2}},
+        }
+    )
+    with pytest.raises(ValueError, match=r"would produce 5 total designs, exceeding --max_designs \(4\)"):
+        ab.validate_pilot_sparse_cap(
+            d_o,
+            ab.AdaptiveBudgetSettings(
+                pilot_designs=2, target_passing_designs=4, min_designs=2, max_designs=4
+            ),
+        )
+
+    # 5. Binary-search sparse cap scales to max_designs=60000 cleanly
+    sparse_big = sorted(set(range(60000)) - {10})
+    k = ab._largest_feasible_batches(
+        {"t": sparse_big},
+        ["t"],
+        upper_batches=60000,
+        diffusion_batch_size=1,
+        max_designs=60000,
+    )
+    assert k == 60000
+
+
+def test_pass3_partial_reuse_layout_batch_size_and_step_tamper_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    spec_path = tmp_path / "target.yaml"
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 50\n")
+    _make_stub_pipeline_executor(
+        monkeypatch, pass_pattern_by_stem={"target": [True, False]}, use_esmfold2=False
+    )
+
+    # 1. Resolved run with pilot=100, max=100, explicit diffusion_batch_size=1
+    base_100 = [
+        "--moldir",
+        str(moldir),
+        "--adaptive_budget",
+        "--pilot_designs",
+        "100",
+        "--target_passing_designs",
+        "10",
+        "--max_designs",
+        "100",
+        "--adaptive_confidence",
+        "0.5",
+    ]
+    cli.configure_command(
+        _parse_configure_args(tmp_path, *base_100, "--diffusion_batch_size", "1")
+    )
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+
+    # Omitting --diffusion_batch_size on --reuse --steps filtering STILL matches saved_bs=1 (100 batches <= 100/1)
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_100, "--reuse", "--budget", "15", "--steps", "filtering"
+        )
+    )
+    assert yaml.safe_load((out_dir / "steps.yaml").read_text())["adaptive_budget"]["resolved"] is True
+
+    # Explicitly passing mismatched --diffusion_batch_size 10 is rejected
+    with pytest.raises(
+        ValueError, match=r"when no matching resolved adaptive_budget\.json exists"
+    ):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path,
+                *base_100,
+                "--diffusion_batch_size",
+                "10",
+                "--reuse",
+                "--steps",
+                "filtering",
+            )
+        )
+
+    # 2. Partial reuse validates inverse-fold layout (catches orphan sibling target_00_1)
+    if_dir = out_dir / "intermediate_designs_inverse_folded"
+    (if_dir / "target_00_1.cif").write_text("orphan sibling")
+    np.savez(if_dir / "target_00_1.npz", design_mask=np.ones(4))
+    with pytest.raises(ValueError, match="Incompatible or orphan inverse-folded outputs"):
+        cli.configure_command(
+            _parse_configure_args(
+                tmp_path, *base_100, "--reuse", "--steps", "analysis", "filtering"
+            )
+        )
+    (if_dir / "target_00_1.cif").unlink()
+    (if_dir / "target_00_1.npz").unlink()
+
+    # 3. Restore full resolved manifest and test resolved step tampering + skip_existing_kind
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path, *base_100, "--diffusion_batch_size", "1", "--reuse"
+        )
+    )
+
+    # Tampering inverse_folding multiplicity on resolved execute --steps inverse_folding is rejected
+    if_yaml = out_dir / "config" / "inverse_folding.yaml"
+    if_cfg = omegaconf.OmegaConf.load(if_yaml)
+    if_cfg.data.cfg.multiplicity = 2
+    omegaconf.OmegaConf.save(if_cfg, if_yaml)
+    with pytest.raises(ValueError, match="Saved configuration for 'inverse_folding'"):
+        cli.execute_command(
+            cli.build_parser().parse_args(
+                ["execute", str(out_dir), "--no_subprocess", "--steps", "inverse_folding"]
+            )
+        )
+    if_cfg.data.cfg.multiplicity = 1
+    omegaconf.OmegaConf.save(if_cfg, if_yaml)
+
+    # Tampering design_folding skip_existing_kind is rejected
+    df_yaml = out_dir / "config" / "design_folding.yaml"
+    df_cfg = omegaconf.OmegaConf.load(df_yaml)
+    df_cfg.data.skip_existing_kind = "folded"
+    omegaconf.OmegaConf.save(df_cfg, df_yaml)
+    with pytest.raises(ValueError, match=r"must keep data\.skip_existing_kind='design_folded'"):
+        cli.execute_command(
+            cli.build_parser().parse_args(
+                ["execute", str(out_dir), "--no_subprocess", "--steps", "design_folding"]
+            )
+        )
+    df_cfg.data.skip_existing_kind = "design_folded"
+    omegaconf.OmegaConf.save(df_cfg, df_yaml)
+
+    # 4. Reconfigure --reuse for budget re-estimation, then edit target.yaml BEFORE execute -> rejected!
+    cli.configure_command(
+        _parse_configure_args(
+            tmp_path,
+            *base_100,
+            "--diffusion_batch_size",
+            "1",
+            "--reuse",
+            "--refolding_rmsd_threshold",
+            "2.0",
+        )
+    )
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 99\n")
+    with pytest.raises(ValueError, match="Cannot --reuse existing adaptive outputs"):
+        cli.execute_command(
+            cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+        )
+    spec_path.write_text("entities:\n  - protein:\n      id: A\n      sequence: 50\n")
+
+
+def test_pass3_reuse_rejects_dropping_target_whose_outputs_remain_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(cli, "load_canonicals", lambda moldir: {})
+    monkeypatch.setattr(cli, "check_design_specs", lambda args, moldir, mols: None)
+    monkeypatch.setattr(cli, "_query_nvidia_gpus", list)
+
+    moldir = tmp_path / "mols"
+    moldir.mkdir()
+    ckpt = tmp_path / "dummy.ckpt"
+    ckpt.touch()
+    spec_a = tmp_path / "target_a.yaml"
+    spec_b = tmp_path / "target_b.yaml"
+    spec_a.write_text("a: 1\n")
+    spec_b.write_text("b: 1\n")
+
+    _make_stub_pipeline_executor(
+        monkeypatch,
+        pass_pattern_by_stem={"target_a": [True, False], "target_b": [True, False]},
+        use_esmfold2=False,
+    )
+
+    def _run_cfg(specs: list[Path], *extra: str):
+        args = cli.build_parser().parse_args(
+            [
+                "configure",
+                *[str(s) for s in specs],
+                "--output",
+                str(tmp_path / "out"),
+                "--protocol",
+                "protein-small_molecule",
+                "--moldir",
+                str(moldir),
+                "--design_checkpoints",
+                str(ckpt),
+                "--inverse_fold_checkpoint",
+                str(ckpt),
+                "--folding_checkpoint",
+                str(ckpt),
+                "--affinity_checkpoint",
+                str(ckpt),
+                "--devices",
+                "1",
+                "--use_kernels",
+                "false",
+                "--adaptive_budget",
+                "--pilot_designs",
+                "4",
+                "--target_passing_designs",
+                "2",
+                "--max_designs",
+                "10",
+                "--adaptive_confidence",
+                "0.5",
+                *extra,
+            ]
+        )
+        cli.configure_command(args)
+
+    _run_cfg([spec_a, spec_b])
+    out_dir = tmp_path / "out"
+    cli.execute_command(
+        cli.build_parser().parse_args(["execute", str(out_dir), "--no_subprocess"])
+    )
+
+    # Dropping target_b during --reuse while target_b's outputs remain on disk is rejected
+    with pytest.raises(ValueError, match="dropped design_spec"):
+        _run_cfg([spec_a], "--reuse")
