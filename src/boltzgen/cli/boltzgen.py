@@ -58,6 +58,21 @@ import torch
 from rdkit import Chem  # noqa: E402
 from boltzgen.data.parse.yaml import load_yaml  # noqa: E402
 
+from boltzgen.cli.adaptive_budget import (
+    ADAPTIVE_BUDGET_FILENAME,
+    ADAPTIVE_FILTER_CONFIG_NAME,
+    DEFAULT_ADAPTIVE_CONFIDENCE,
+    DEFAULT_MAX_DESIGNS,
+    DEFAULT_NUM_DESIGNS,
+    DEFAULT_PILOT_DESIGNS,
+    DEFAULT_TARGET_PASSING_DESIGNS,
+    adaptive_config_fingerprint,
+    apply_stage2_adaptive_configs,
+    evaluate_pilot_and_plan_budget,
+    format_adaptive_summary,
+    load_matching_resolved_budget,
+    resolve_adaptive_budget_settings,
+)
 from boltzgen.data import const
 from boltzgen.data.mol import load_canonicals
 from boltzgen.data.parse.schema import YamlDesignParser
@@ -235,9 +250,56 @@ def add_configure_arguments(
     p.add_argument(
         "--num_designs",
         type=int,
-        help="Number of total designs to generate. This commonly would be something like 10,000"
-        "After generating 10,000 designs we then filter down to --budget many designs in the filter step",
-        default=10000,
+        help="Number of total designs to generate. This commonly would be something like 10,000. "
+        "After generating 10,000 designs we then filter down to --budget many designs in the filter step. "
+        f"Default: {DEFAULT_NUM_DESIGNS} (cannot be combined with --adaptive_budget).",
+        default=None,
+    )
+    p.add_argument(
+        "--adaptive_budget",
+        action="store_true",
+        default=False,
+        help="Adaptively choose the total number of designs from a small pilot run. "
+        "Runs --pilot_designs first, estimates the per-target hard-filter pass rate "
+        "using the configured filtering rules, sets the total sampling budget to reach "
+        "--target_passing_designs (bounded by --min_designs and --max_designs), and "
+        "reuses all pilot outputs when generating any remaining designs.",
+    )
+    p.add_argument(
+        "--pilot_designs",
+        type=int,
+        default=None,
+        help="Number of pilot designs to generate in stage 1 when --adaptive_budget is enabled "
+        f"(typically 500 to 1,000). Default: {DEFAULT_PILOT_DESIGNS}.",
+    )
+    p.add_argument(
+        "--target_passing_designs",
+        type=int,
+        default=None,
+        help="Target number of unique hard-filter-passing designs before ranking and diversity "
+        f"selection when --adaptive_budget is enabled. Default: {DEFAULT_TARGET_PASSING_DESIGNS}.",
+    )
+    p.add_argument(
+        "--min_designs",
+        type=int,
+        default=None,
+        help="Minimum total number of designs when --adaptive_budget is enabled. "
+        "Default: --pilot_designs.",
+    )
+    p.add_argument(
+        "--max_designs",
+        type=int,
+        default=None,
+        help="Maximum total number of designs when --adaptive_budget is enabled. "
+        f"Default: {DEFAULT_MAX_DESIGNS}.",
+    )
+    p.add_argument(
+        "--adaptive_confidence",
+        type=float,
+        default=None,
+        help="One-sided confidence level in [0.5, 1.0) for the Wilson score lower bound on "
+        "the pilot pass rate when --adaptive_budget is enabled (0.5 uses the raw point "
+        f"estimate; 0.95 is a conservative 95%% lower bound). Default: {DEFAULT_ADAPTIVE_CONFIDENCE}.",
     )
     p.add_argument(
         "--diffusion_batch_size",
@@ -741,6 +803,29 @@ def configure_command(args: argparse.Namespace) -> None:
         $ boltzgen configure path/to/design.yaml --output out_dir --protocol peptide-anything
     """
     _resolve_inverse_fold_model(args)
+    user_config_args_by_step = parse_config_args({}, getattr(args, "config", None), step_names)
+    adaptive_settings = resolve_adaptive_budget_settings(
+        args, user_config_args_by_step.get("design", [])
+    )
+    if adaptive_settings is not None and args.steps is not None:
+        required_steps = ["design"]
+        if not args.skip_inverse_folding:
+            required_steps.append("inverse_folding")
+        required_steps.append("folding")
+        if args.protocol in ["protein-anything", "protein-small_molecule"]:
+            required_steps.append("design_folding")
+        if args.protocol == "protein-small_molecule":
+            required_steps.append("affinity")
+        else:
+            required_steps.append("esmfold2_scoring")
+        required_steps.append("analysis")
+        requested_steps = set(args.steps)
+        missing_steps = [s for s in required_steps if s not in requested_steps]
+        if missing_steps:
+            raise ValueError(
+                f"--adaptive_budget requires all pre-filtering steps for protocol "
+                f"'{args.protocol}'; missing: {', '.join(missing_steps)}"
+            )
     moldir = get_artifact_path(args, args.moldir, repo_type="dataset")
     mols = load_canonicals(moldir=moldir)
 
@@ -756,6 +841,47 @@ def configure_command(args: argparse.Namespace) -> None:
     check_design_specs(args, moldir, mols)
 
     pipeline = BinderDesignPipeline(args, moldir)
+    adaptive_resolved_receipt: Optional[Dict[str, Any]] = None
+    adaptive_fingerprint: Optional[str] = None
+    if adaptive_settings is not None:
+        if args.steps is not None:
+            requested_steps = set(args.steps)
+            missing_steps = [
+                step_name
+                for step_name in pipeline.required_pre_filter_steps
+                if step_name not in requested_steps
+            ]
+            if missing_steps:
+                raise ValueError(
+                    f"--adaptive_budget requires all pre-filtering steps for protocol "
+                    f"'{args.protocol}'; missing: {', '.join(missing_steps)}"
+                )
+        filter_cfg = pipeline.filtering_step.get_config()
+        design_stems = [Path(spec).stem for spec in args.design_spec]
+        adaptive_fingerprint = adaptive_config_fingerprint(
+            adaptive_settings,
+            filter_cfg,
+            design_stems=design_stems,
+            diffusion_batch_size=pipeline.diffusion_batch_size,
+            sequences_per_backbone=pipeline.sequences_per_backbone,
+        )
+        if args.reuse:
+            adaptive_resolved_receipt = load_matching_resolved_budget(
+                output_dir, adaptive_fingerprint
+            )
+            if adaptive_resolved_receipt is not None:
+                resolved_num_designs = int(
+                    adaptive_resolved_receipt["decision"]["selected_num_designs"]
+                )
+                print(
+                    f"Reusing previously resolved adaptive budget from "
+                    f"{output_dir / ADAPTIVE_BUDGET_FILENAME}: "
+                    f"{resolved_num_designs:,} designs"
+                )
+                pipeline = BinderDesignPipeline(
+                    args, moldir, adaptive_resolved_num_designs=resolved_num_designs
+                )
+
     if args.steps is not None:
         pipeline.filter_steps(args.steps)
 
@@ -791,6 +917,9 @@ def configure_command(args: argparse.Namespace) -> None:
         config_dir.rename(prev_config_dir)
     config_dir.mkdir(parents=True)
 
+    if not args.reuse:
+        (output_dir / ADAPTIVE_BUDGET_FILENAME).unlink(missing_ok=True)
+
     # Prepare step configurations and collect step info
     steps_info = []
     for step in pipeline.steps:
@@ -807,7 +936,48 @@ def configure_command(args: argparse.Namespace) -> None:
 
     # Write steps.yaml file
     steps_yaml_path = output_dir / "steps.yaml"
-    steps_data = {"steps": steps_info}
+    steps_data: Dict[str, Any] = {"steps": steps_info}
+    if adaptive_settings is not None:
+        if any(info["name"] == "filtering" for info in steps_info):
+            filter_config_rel = str((config_dir / "filtering.yaml").relative_to(output_dir))
+        else:
+            adaptive_filter_path = config_dir / ADAPTIVE_FILTER_CONFIG_NAME
+            with open(adaptive_filter_path, "w") as f:
+                omegaconf.OmegaConf.save(pipeline.filtering_step.get_config(), f)
+            filter_config_rel = str(adaptive_filter_path.relative_to(output_dir))
+
+        adaptive_meta: Dict[str, Any] = {
+            "enabled": True,
+            "resolved": adaptive_resolved_receipt is not None,
+            "pilot_designs": adaptive_settings.pilot_designs,
+            "pilot_actual_designs": (
+                math.ceil(
+                    adaptive_settings.pilot_designs / pipeline.diffusion_batch_size
+                )
+                * pipeline.diffusion_batch_size
+            ),
+            "target_passing_designs": adaptive_settings.target_passing_designs,
+            "min_designs": adaptive_settings.min_designs,
+            "max_designs": adaptive_settings.max_designs,
+            "confidence": adaptive_settings.confidence,
+            "diffusion_batch_size": pipeline.diffusion_batch_size,
+            "sequences_per_backbone": pipeline.sequences_per_backbone,
+            "filter_config_file": filter_config_rel,
+            "config_fingerprint": adaptive_fingerprint,
+        }
+        if adaptive_resolved_receipt is not None:
+            decision = adaptive_resolved_receipt["decision"]
+            adaptive_meta.update(
+                {
+                    "selected_num_designs": int(decision["selected_num_designs"]),
+                    "target_batches": int(decision["target_batches"]),
+                    "effective_total_designs": int(decision["effective_total_designs"]),
+                    "additional_designs": int(decision["additional_designs"]),
+                    "governing_target": str(decision["governing_target"]),
+                    "receipt_file": ADAPTIVE_BUDGET_FILENAME,
+                }
+            )
+        steps_data["adaptive_budget"] = adaptive_meta
 
     with open(steps_yaml_path, "w") as f:
         yaml.dump(steps_data, f, default_flow_style=False, sort_keys=False)
@@ -974,73 +1144,14 @@ def _low_vram_gpu_detected(threshold_gib: float = 36.0) -> bool:
     return bool(gpus) and min(g[3] for g in gpus) < threshold_gib * 1024.0
 
 
-def execute_command(args: argparse.Namespace) -> None:
-    """
-    Execute a **pre-configured binder design pipeline** from a directory of YAML files.
-
-    Reads the `steps.yaml` manifest written by `configure_command(...)` and executes
-    each step sequentially, either in subprocesses or directly in-process.
-
-    Options
-    --------
-    * `--no_subprocess` : Run in the main process instead of spawning Python subprocesses.
-    * `--steps` : Restrict to specific pipeline steps.
-    * `--reuse` : Skip recomputation for existing results.
-
-    Expected directory structure (produced by `configure_command(...)`):
-        output_dir/
-            ├── config/
-            │     ├── design.yaml
-            │     ├── folding.yaml
-            │     └── ...
-            └── steps.yaml
-
-    Usually this is executed by `boltzgen run ...` but it can be used like:
-        $ boltzgen execute --output out_dir
-    """
-    config_dir = args.output
-
-    if not config_dir.exists() or not config_dir.is_dir():
-        raise FileNotFoundError(f"Configuration directory not found: {config_dir}")
-
-    # Look for steps.yaml file
-    steps_yaml_path = config_dir / "steps.yaml"
-    if not steps_yaml_path.exists():
-        raise FileNotFoundError(
-            f"Steps manifest not found: {steps_yaml_path}. Run 'boltzgen configure' first."
-        )
-
-    # Load steps from steps.yaml
-    with open(steps_yaml_path, "r") as f:
-        steps_data = load_yaml(f)
-
-    if not isinstance(steps_data, dict) or "steps" not in steps_data:
-        raise ValueError(f"Invalid steps.yaml format in {steps_yaml_path}")
-
-    # Filter steps if specific steps are requested
-    enabled_steps = set(args.steps) if args.steps else None
-    resolved_steps: List[Tuple[str, Path]] = []
-
-    for step_info in steps_data["steps"]:
-        step_name = step_info["name"]
-        config_filename = step_info["config_file"]
-
-        # Skip if this step is not in the enabled steps list
-        if enabled_steps is not None and step_name not in enabled_steps:
-            continue
-
-        # Build full path to config file
-        config_path = config_dir / config_filename
-        if not config_path.exists():
-            raise FileNotFoundError(f"Config file not found: {config_path}")
-
-        resolved_steps.append((step_name, config_path))
-
+def _execute_steps(
+    resolved_steps: List[Tuple[str, Path]],
+    *,
+    subprocess_mode: Optional[bool],
+    stage_label: Optional[str] = None,
+) -> None:
+    """Execute an ordered list of pipeline steps, reusing compatible models in-process."""
     if not resolved_steps:
-        if enabled_steps:
-            print(f"No matching steps found for: {', '.join(enabled_steps)}")
-        else:
-            print(f"No steps found in {steps_yaml_path}")
         return
 
     from boltzgen.task.predict.predict import (
@@ -1048,7 +1159,6 @@ def execute_command(args: argparse.Namespace) -> None:
         release_unused_cached_models,
     )
 
-    subprocess_mode = getattr(args, "subprocess", None)
     esmfold2_indices = [
         i for i, (name, _) in enumerate(resolved_steps) if name == "esmfold2_scoring"
     ]
@@ -1074,15 +1184,16 @@ def execute_command(args: argparse.Namespace) -> None:
     total_steps = len(resolved_steps)
     prev_progress = os.environ.get("BOLTZGEN_PIPELINE_PROGRESS")
     prev_step = os.environ.get("BOLTZGEN_PIPELINE_STEP")
+    prefix = f"[{stage_label}] " if stage_label else ""
     try:
         with predict_model_cache():
             for idx0, (step_name, config_path) in enumerate(resolved_steps):
                 index = idx0 + 1
                 print("**************************************************")
-                print(f"Pipeline step {index} of {total_steps}: {step_name}")
+                print(f"{prefix}Pipeline step {index} of {total_steps}: {step_name}")
 
                 os.environ["BOLTZGEN_PIPELINE_PROGRESS"] = (
-                    f"Step {index}/{total_steps}"
+                    f"{prefix}Step {index}/{total_steps}"
                 )
                 os.environ["BOLTZGEN_PIPELINE_STEP"] = step_name
 
@@ -1094,7 +1205,10 @@ def execute_command(args: argparse.Namespace) -> None:
                         False
                         if subprocess_mode is False
                         else (
-                            (avoid_parent_cuda_before_esmfold2 and idx0 < last_esmfold2_idx)
+                            (
+                                avoid_parent_cuda_before_esmfold2
+                                and idx0 < last_esmfold2_idx
+                            )
                             or not _can_run_in_process(cfg)
                         )
                     )
@@ -1150,7 +1264,7 @@ def execute_command(args: argparse.Namespace) -> None:
 
                 elapsed = time.time() - start
                 print(
-                    f"✓ Step {step_name} completed successfully in {elapsed:.1f}s"
+                    f"✓ {prefix}Step {step_name} completed successfully in {elapsed:.1f}s"
                 )
     finally:
         if prev_progress is None:
@@ -1161,6 +1275,162 @@ def execute_command(args: argparse.Namespace) -> None:
             os.environ.pop("BOLTZGEN_PIPELINE_STEP", None)
         else:
             os.environ["BOLTZGEN_PIPELINE_STEP"] = prev_step
+
+
+def execute_command(args: argparse.Namespace) -> None:
+    """
+    Execute a **pre-configured binder design pipeline** from a directory of YAML files.
+
+    Reads the `steps.yaml` manifest written by `configure_command(...)` and executes
+    each step sequentially, either in subprocesses or directly in-process.
+
+    Options
+    --------
+    * `--no_subprocess` : Run in the main process instead of spawning Python subprocesses.
+    * `--steps` : Restrict to specific pipeline steps.
+    * `--reuse` : Skip recomputation for existing results.
+
+    Expected directory structure (produced by `configure_command(...)`):
+        output_dir/
+            ├── config/
+            │     ├── design.yaml
+            │     ├── folding.yaml
+            │     └── ...
+            └── steps.yaml
+
+    Usually this is executed by `boltzgen run ...` but it can be used like:
+        $ boltzgen execute --output out_dir
+    """
+    config_dir = args.output
+
+    if not config_dir.exists() or not config_dir.is_dir():
+        raise FileNotFoundError(f"Configuration directory not found: {config_dir}")
+
+    # Look for steps.yaml file
+    steps_yaml_path = config_dir / "steps.yaml"
+    if not steps_yaml_path.exists():
+        raise FileNotFoundError(
+            f"Steps manifest not found: {steps_yaml_path}. Run 'boltzgen configure' first."
+        )
+
+    # Load steps from steps.yaml
+    with open(steps_yaml_path, "r") as f:
+        steps_data = load_yaml(f)
+
+    if not isinstance(steps_data, dict) or "steps" not in steps_data:
+        raise ValueError(f"Invalid steps.yaml format in {steps_yaml_path}")
+
+    # Filter steps if specific steps are requested
+    enabled_steps = set(args.steps) if args.steps else None
+    all_configured_steps: List[Tuple[str, Path]] = []
+    resolved_steps: List[Tuple[str, Path]] = []
+
+    for step_info in steps_data["steps"]:
+        step_name = step_info["name"]
+        config_filename = step_info["config_file"]
+
+        # Build full path to config file
+        config_path = config_dir / config_filename
+        if not config_path.exists():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+
+        all_configured_steps.append((step_name, config_path))
+        # Skip if this step is not in the enabled steps list
+        if enabled_steps is not None and step_name not in enabled_steps:
+            continue
+        resolved_steps.append((step_name, config_path))
+
+    if not resolved_steps:
+        if enabled_steps:
+            print(f"No matching steps found for: {', '.join(enabled_steps)}")
+        else:
+            print(f"No steps found in {steps_yaml_path}")
+        return
+
+    subprocess_mode = getattr(args, "subprocess", None)
+    adaptive_meta = steps_data.get("adaptive_budget")
+    if (
+        isinstance(adaptive_meta, dict)
+        and adaptive_meta.get("enabled")
+        and not adaptive_meta.get("resolved", False)
+    ):
+        all_pre_filter_names = [
+            name for name, _ in all_configured_steps if name != "filtering"
+        ]
+        resolved_names = {name for name, _ in resolved_steps}
+        missing_pre_filter = [
+            name for name in all_pre_filter_names if name not in resolved_names
+        ]
+        if missing_pre_filter:
+            raise ValueError(
+                "Unresolved adaptive_budget configuration requires executing all "
+                f"pre-filtering steps together; missing: {', '.join(missing_pre_filter)}"
+            )
+
+        step_path_map = dict(all_configured_steps)
+        if "design" not in step_path_map or "analysis" not in step_path_map:
+            raise ValueError(
+                "Adaptive budget execution requires both 'design' and 'analysis' steps"
+            )
+        filter_config_rel = adaptive_meta.get("filter_config_file")
+        if not filter_config_rel:
+            raise ValueError(
+                f"Missing adaptive_budget.filter_config_file in {steps_yaml_path}"
+            )
+        filter_config_path = config_dir / str(filter_config_rel)
+        if not filter_config_path.exists():
+            raise FileNotFoundError(
+                f"Adaptive filter config file not found: {filter_config_path}"
+            )
+
+        pilot_steps = [
+            (name, path) for name, path in resolved_steps if name != "filtering"
+        ]
+        filtering_steps = [
+            (name, path) for name, path in resolved_steps if name == "filtering"
+        ]
+
+        print("\n=== Adaptive sampling budget: Stage 1 (pilot) ===")
+        _execute_steps(
+            pilot_steps,
+            subprocess_mode=subprocess_mode,
+            stage_label="Adaptive pilot",
+        )
+
+        plan = evaluate_pilot_and_plan_budget(
+            output_dir=config_dir,
+            adaptive_meta=adaptive_meta,
+            design_config_path=step_path_map["design"],
+            filter_config_path=filter_config_path,
+            inverse_folding_config_path=step_path_map.get("inverse_folding"),
+        )
+        receipt_path = apply_stage2_adaptive_configs(
+            output_dir=config_dir,
+            steps_yaml_path=steps_yaml_path,
+            steps_data=steps_data,
+            plan=plan,
+        )
+        print("\n" + format_adaptive_summary(plan, receipt_path))
+
+        if plan.needs_expansion:
+            print(
+                f"\n=== Adaptive sampling budget: Stage 2 (expanding to "
+                f"{plan.effective_total_designs:,} total designs) ==="
+            )
+            _execute_steps(
+                resolved_steps,
+                subprocess_mode=subprocess_mode,
+                stage_label="Adaptive expand",
+            )
+        elif filtering_steps:
+            _execute_steps(
+                filtering_steps,
+                subprocess_mode=subprocess_mode,
+                stage_label="Adaptive filter",
+            )
+        return
+
+    _execute_steps(resolved_steps, subprocess_mode=subprocess_mode)
 
 
 #### Pipeline implementation ####
@@ -1242,7 +1512,13 @@ class BinderDesignPipeline:
       generated YAMLs.
     """
 
-    def __init__(self, args: argparse.Namespace, moldir: Path):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        moldir: Path,
+        *,
+        adaptive_resolved_num_designs: Optional[int] = None,
+    ):
         protocol = args.protocol
         use_solublempnn = _resolve_inverse_fold_model(args) == "solublempnn"
 
@@ -1331,10 +1607,47 @@ class BinderDesignPipeline:
         # Design generation
         output_dir = args.output / "intermediate_designs"
         print(f"Raw designs will be saved to: {output_dir}")
+        self.adaptive_settings = resolve_adaptive_budget_settings(
+            args, user_config_args_by_step.get("design", [])
+        )
+        if self.adaptive_settings is not None:
+            design_target_count = (
+                adaptive_resolved_num_designs
+                if adaptive_resolved_num_designs is not None
+                else self.adaptive_settings.pilot_designs
+            )
+            batch_size_ref = self.adaptive_settings.pilot_designs
+        else:
+            raw_num_designs = getattr(args, "num_designs", None)
+            design_target_count = (
+                DEFAULT_NUM_DESIGNS if raw_num_designs is None else raw_num_designs
+            )
+            if (
+                isinstance(design_target_count, bool)
+                or not isinstance(design_target_count, int)
+                or design_target_count < 1
+            ):
+                raise ValueError("--num_designs must be a positive integer")
+            batch_size_ref = design_target_count
+
         diffusion_batch_size = args.diffusion_batch_size
         if diffusion_batch_size is None:
-            diffusion_batch_size = 1 if args.num_designs < 100 else 10
-        num_batches = math.ceil(args.num_designs / diffusion_batch_size)
+            diffusion_batch_size = 1 if batch_size_ref < 100 else 10
+        elif (
+            isinstance(diffusion_batch_size, bool)
+            or not isinstance(diffusion_batch_size, int)
+            or diffusion_batch_size < 1
+        ):
+            raise ValueError("--diffusion_batch_size must be a positive integer")
+        num_batches = math.ceil(design_target_count / diffusion_batch_size)
+        self.design_target_count = design_target_count
+        self.diffusion_batch_size = diffusion_batch_size
+        self.num_batches = num_batches
+        self.sequences_per_backbone = (
+            1
+            if args.skip_inverse_folding
+            else int(getattr(args, "inverse_fold_num_sequences", 1))
+        )
         print(f"Using diffusion batch size: {diffusion_batch_size}")
         print(f"Number of diffusion batches: {num_batches}")
 
@@ -1680,18 +1993,21 @@ class BinderDesignPipeline:
             print(f"Filtering size buckets: {parsed_size_buckets}")
             filter_cli_args.append(f"size_buckets={json.dumps(parsed_size_buckets)}")
 
-        self.steps.append(
-            PipelineStep(
-                name="filtering",
-                config_path=args.config_dir / "filtering.yaml",
-                args=(
-                    filter_base_args
-                    + protocol_args_by_step.get("filtering", [])
-                    + filter_cli_args
-                    + user_config_args_by_step["filtering"]
-                ),
-            )
+        filtering_step = PipelineStep(
+            name="filtering",
+            config_path=args.config_dir / "filtering.yaml",
+            args=(
+                filter_base_args
+                + protocol_args_by_step.get("filtering", [])
+                + filter_cli_args
+                + user_config_args_by_step["filtering"]
+            ),
         )
+        self.filtering_step = filtering_step
+        self.steps.append(filtering_step)
+        self.required_pre_filter_steps = [
+            step.name for step in self.steps if step.name != "filtering"
+        ]
 
     def filter_steps(self, enabled_steps: List[str]):
         self.steps = [s for s in self.steps if s.name in enabled_steps]
