@@ -129,7 +129,20 @@ All command line args are explained in ["All Command Line Arguments"](#all-comma
 More is better. The "minimum" depends on your target.  
 BoltzGen should be run on a GPU. On the right you can see the time required for each step in the pipeline for a single design on an A100 GPU.
 
-We suggest first running with e.g. `--num_design 50`, checking that everything behaves as desired, and then increasing `--num_design` to between 10,000 - 60,000.
+We suggest first running with e.g. `--num_designs 50`, checking that everything behaves as desired, and then either increasing `--num_designs` to between 10,000 - 60,000 or enabling `--adaptive_budget`:
+
+```bash
+boltzgen run example/vanilla_protein/1g13prot.yaml \
+  --output workbench/test_adaptive \
+  --protocol protein-anything \
+  --adaptive_budget \
+  --pilot_designs 1000 \
+  --target_passing_designs 1000 \
+  --max_designs 60000 \
+  --budget 30
+```
+
+With `--adaptive_budget`, BoltzGen first runs a small pilot (`--pilot_designs` per input YAML, typically 500–1,000 designs), estimates each target's hard-filter pass rate using the configured filtering criteria (with a conservative one-sided 95% Wilson lower bound by default and global sequence deduplication matching `Filter`), sets the per-target total sampling budget to reach `--target_passing_designs` (bounded by `--min_designs` and `--max_designs`), reuses all pilot outputs when generating any remaining designs, and records the full estimate in `<output>/adaptive_budget.json`.
 
 ## Pipeline output
 When the pipeline completes your output directory will have:
@@ -455,8 +468,14 @@ The `boltzgen run` command executes the BoltzGen binder design pipeline. Here ar
 - `--reuse` - Reuse existing results across all steps. Generate only as many new designs are needed to achieve the specified total number of designs.
 
 ### Design
-- `--num_designs NUM_DESIGNS` - Number of total designs to generate. This commonly would be something like 10,000. After generating 10,000 designs we then filter down to `--budget` many designs in the filter step
-- `--diffusion_batch_size DIFFUSION_BATCH_SIZE` - Number of diffusion samples to generate per trunk run. If not specified, this defaults to 1 if `--num-designs` is less than 100, and 10 otherwise. Note that for design tasks that randomly sample the binder length (or use randomness in other ways), all designs generated in the same batch will share the same length. Having a large diffusion batch size compared to the total number of designs to generate will therefore not evenly sample the possible lengths.
+- `--num_designs NUM_DESIGNS` - Number of total designs to generate. This commonly would be something like 10,000. After generating 10,000 designs we then filter down to `--budget` many designs in the filter step. Default: 10000 (cannot be combined with `--adaptive_budget`).
+- `--adaptive_budget` - Adaptively choose the total number of designs from a small pilot run: runs `--pilot_designs` per input YAML first, estimates each target's hard-filter pass rate using the configured filtering rules (with global sequence deduplication matching `Filter`), sets the per-target total sampling budget to reach `--target_passing_designs` (clamped between `--min_designs` and `--max_designs`), reuses all pilot outputs for any remaining designs, and writes `<output>/adaptive_budget.json`.
+- `--pilot_designs PILOT_DESIGNS` - Number of pilot designs per input YAML to generate in stage 1 when `--adaptive_budget` is enabled (typically 500–1,000). Default: 1000.
+- `--target_passing_designs TARGET_PASSING_DESIGNS` - Target number of unique hard-filter-passing designs per input YAML before ranking and diversity selection when `--adaptive_budget` is enabled. Default: 1000.
+- `--min_designs MIN_DESIGNS` - Minimum total number of designs per input YAML when `--adaptive_budget` is enabled. Default: `--pilot_designs`.
+- `--max_designs MAX_DESIGNS` - Maximum total number of designs per input YAML when `--adaptive_budget` is enabled. Default: 60000.
+- `--adaptive_confidence ADAPTIVE_CONFIDENCE` - One-sided confidence level in `[0.5, 1.0)` for the Wilson score lower bound on the pilot pass rate when `--adaptive_budget` is enabled (`0.5` uses the raw point estimate; `0.95` is a conservative 95% lower bound). Default: 0.95.
+- `--diffusion_batch_size DIFFUSION_BATCH_SIZE` - Number of diffusion samples to generate per trunk run. If not specified, this defaults to 1 if `--num_designs` (or `--pilot_designs` with `--adaptive_budget`) is less than 100, and 10 otherwise (falling back to 1 under `--adaptive_budget` if batch size 10 cannot fit within `--max_designs`). Note that for design tasks that randomly sample the binder length (or use randomness in other ways), all designs generated in the same batch will share the same length. Having a large diffusion batch size compared to the total number of designs to generate will therefore not evenly sample the possible lengths.
 - `--design_checkpoints DESIGN_CHECKPOINTS [DESIGN_CHECKPOINTS ...]` - Path to the boltzgen checkpoint(s). One or more checkpoints are supported. Just specifying an individual path here will work. Each will be used for an equal fraction of the designs. By default, two checkpoints are used. Default: `['huggingface:boltzgen/boltzgen1_diverse:boltzgen1_diverse.ckpt', 'huggingface:boltzgen/boltzgen1_adherence:boltzgen1_adherence.ckpt']`
 - `--step_scale STEP_SCALE` - Fixed step scale to use (e.g. 1.8). Default is to use a schedule
 - `--noise_scale NOISE_SCALE` - Fixed noise scale to use (e.g. 0.98). Default is to use a schedule
